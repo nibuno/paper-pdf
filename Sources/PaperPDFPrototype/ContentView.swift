@@ -32,8 +32,10 @@ struct ContentView: View {
         }
       }
 
-      Divider()
-      statusBar
+      if let message = model.statusMessage {
+        Divider()
+        statusBar(message)
+      }
     }
     .onOpenURL { model.handleOpenURL($0) }
     .onAppear { model.openCommandLineDocumentIfNeeded() }
@@ -297,46 +299,42 @@ struct ContentView: View {
 
       stickyNotesSection
 
-      VStack(alignment: .leading, spacing: 8) {
-        Text("選択テキスト")
-          .font(.headline)
-
-        if model.selectedText.isEmpty {
-          Text("PDF本文をドラッグして、引用したい部分を選択してください。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        } else {
-          Text(model.selectedText)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(4)
-        }
-
-        if !model.permissions.allowsCopying {
-          Label(
-            "このPDFはコピー不許可のため、本文のコピーとメモ引用は利用できません。ページメモは手入力できます。",
-            systemImage: "lock.fill"
-          )
-          .font(.caption)
-          .foregroundStyle(.orange)
-          .fixedSize(horizontal: false, vertical: true)
-        }
-
-        HStack {
-          Button("コピー") {
-            model.copySelection()
-          }
-          Button("選択部分をメモへ追加") {
-            model.appendSelectionToCurrentNote()
-          }
-        }
-        .disabled(model.selectedText.isEmpty || !model.permissions.allowsCopying)
+      if model.permissions.allowsCopying {
+        selectionSection
       }
 
       Spacer(minLength: 0)
     }
     .padding(16)
     .background(Color(nsColor: PaperPalette.notesPanel))
+  }
+
+  private var selectionSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("選択テキスト")
+        .font(.headline)
+
+      if model.selectedText.isEmpty {
+        Text("PDF本文をドラッグして、引用したい部分を選択してください。")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else {
+        Text(model.selectedText)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(4)
+      }
+
+      HStack {
+        Button("コピー") {
+          model.copySelection()
+        }
+        Button("選択部分をメモへ追加") {
+          model.appendSelectionToCurrentNote()
+        }
+      }
+      .disabled(model.selectedText.isEmpty)
+    }
   }
 
   private var stickyNotesSection: some View {
@@ -583,9 +581,9 @@ struct ContentView: View {
     }
   }
 
-  private var statusBar: some View {
+  private func statusBar(_ message: String) -> some View {
     HStack {
-      Text(model.statusMessage)
+      Text(message)
         .lineLimit(1)
       Spacer()
     }
