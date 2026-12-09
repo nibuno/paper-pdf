@@ -419,7 +419,7 @@ struct ContentView: View {
       .scrollIndicators(.hidden)
     }
     .frame(width: 72)
-    .background(Color(nsColor: NSColor(calibratedWhite: 0.16, alpha: 1)))
+    .background(Color(nsColor: PaperPalette.desk))
     .overlay(alignment: .leading) {
       Rectangle()
         .fill(Color.white.opacity(0.08))

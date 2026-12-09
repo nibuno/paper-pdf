@@ -19,7 +19,7 @@ struct PDFReaderView: NSViewRepresentable {
     view.pageShadowsEnabled = true
     view.minScaleFactor = 0.25
     view.maxScaleFactor = 5
-    view.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 1)
+    view.backgroundColor = PaperPalette.desk
     view.pageOverlayViewProvider = view
     context.coordinator.attach(to: view)
     return view
@@ -50,10 +50,7 @@ struct PDFReaderView: NSViewRepresentable {
       view.sync(stickyNotes: model.stickyNotes)
     }
 
-    view.syncPaperWear(
-      pageVisits: model.pageVisits,
-      fingerprint: model.documentFingerprint
-    )
+    view.syncPaperWear(pageVisits: model.pageVisits)
     view.interactionMode = model.interactionMode
     view.drawingColor = model.activeDrawingColor
     view.apply(
@@ -224,7 +221,6 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var storedStrokes: [InkStroke] = []
   private var storedStickyNotes: [StickyNote] = []
   private var storedPageVisits: [Int: Int] = [:]
-  private var documentFingerprint = ""
   private var paperOverlays: [ObjectIdentifier: PaperWearOverlayView] = [:]
   private var erasedStrokeIDsDuringGesture: Set<UUID> = []
   private var readingLayout: ReadingLayout = .continuous
@@ -294,6 +290,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       displaysPageBreaks = true
       pageBreakMargins = NSEdgeInsets(top: 4.75, left: 4, bottom: 4.75, right: 4)
       pageShadowsEnabled = true
+    }
+    for overlay in paperOverlays.values {
+      overlay.update(gutterEdge: gutterEdge(forPageAt: overlay.pageIndex))
     }
     displayDirection = .vertical
     autoScales = true
@@ -531,7 +530,6 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     storedStrokes = []
     storedStickyNotes = []
     storedPageVisits = [:]
-    documentFingerprint = ""
     paperOverlays.removeAll()
     erasedStrokeIDsDuringGesture.removeAll()
     transientAnnotation = nil
@@ -562,19 +560,12 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     storedStickyNotes = stickyNotes
   }
 
-  func syncPaperWear(pageVisits: [Int: Int], fingerprint: String) {
-    guard storedPageVisits != pageVisits || documentFingerprint != fingerprint else { return }
+  func syncPaperWear(pageVisits: [Int: Int]) {
+    guard storedPageVisits != pageVisits else { return }
     storedPageVisits = pageVisits
-    documentFingerprint = fingerprint
 
     for overlay in paperOverlays.values {
-      overlay.update(
-        visitCount: pageVisits[overlay.pageIndex, default: 0],
-        textureSeed: PaperWearOverlayView.stableSeed(
-          fingerprint: fingerprint,
-          pageIndex: overlay.pageIndex
-        )
-      )
+      overlay.update(visitCount: pageVisits[overlay.pageIndex, default: 0])
     }
   }
 
@@ -591,13 +582,14 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     let overlay = PaperWearOverlayView(
       pageIndex: pageIndex,
       visitCount: storedPageVisits[pageIndex, default: 0],
-      textureSeed: PaperWearOverlayView.stableSeed(
-        fingerprint: documentFingerprint,
-        pageIndex: pageIndex
-      )
+      gutterEdge: gutterEdge(forPageAt: pageIndex)
     )
     paperOverlays[identifier] = overlay
     return overlay
+  }
+
+  private func gutterEdge(forPageAt pageIndex: Int) -> PaperEdge? {
+    readingLayout == .twoPage ? PaperWearOverlayView.gutterEdge(forPageAt: pageIndex) : nil
   }
 
   private func makeStickyNote(at point: CGPoint, on page: PDFPage) -> StickyNote {

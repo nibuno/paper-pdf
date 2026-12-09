@@ -95,7 +95,6 @@ struct PDFPermissionSummary {
 final class ReaderModel: ObservableObject {
   @Published private(set) var document: PDFDocument?
   @Published private(set) var documentURL: URL?
-  @Published private(set) var documentFingerprint = ""
   @Published private(set) var sidecarURL: URL?
   @Published private(set) var strokes: [InkStroke] = []
   @Published private(set) var stickyNotes: [StickyNote] = []
@@ -170,6 +169,8 @@ final class ReaderModel: ObservableObject {
       }
       return false
     }
+    // Set before any page is requested; PDFDocument creates pages lazily.
+    loadedDocument.delegate = PaperPageFactory.shared
 
     do {
       let (loadedSidecar, location) = try store.load(for: url)
@@ -184,7 +185,6 @@ final class ReaderModel: ObservableObject {
       hasSecurityScopedAccess = newURLHasSecurityScopedAccess
 
       sidecar = loadedSidecar
-      documentFingerprint = loadedSidecar.fingerprint
       sidecarURL = location
       strokes = loadedSidecar.strokes
       stickyNotes = loadedSidecar.stickyNotes
