@@ -129,6 +129,8 @@ final class ReaderModel: ObservableObject {
   private let recentPDFStore: RecentPDFStore
   private var sidecar: DocumentSidecar?
   private var restoreTargetPageIndex: Int?
+  private var visitTracker = PageVisitTracker()
+  private var visitCountTask: Task<Void, Never>?
   private var commandLineDocumentOpenWasChecked = false
   private var securityScopedURL: URL?
   private var hasSecurityScopedAccess = false
@@ -211,9 +213,9 @@ final class ReaderModel: ObservableObject {
         loadedDocument.isLocked
         ? "このPDFはロックされているため、読み取り専用で開きました"
         : "線やメモは自動保存されます"
-      pageVisits[currentPageIndex, default: 0] += 1
+      visitTracker = PageVisitTracker()
+      trackVisit(to: currentPageIndex)
       sidecar?.openedCount += 1
-      sidecar?.pageVisits = pageVisits
       sidecar?.updatedAt = Date()
       saveSidecar()
 
@@ -316,10 +318,8 @@ final class ReaderModel: ObservableObject {
     if let restoreTargetPageIndex {
       guard index == restoreTargetPageIndex else { return }
       self.restoreTargetPageIndex = nil
-      // Opening the document already recorded this page visit. PDFKit emits a
-      // second page-change notification while restoring the saved position;
-      // accepting the position without counting it prevents a first open from
-      // looking like a reread.
+      // Opening the document already started timing this page. PDFKit emits a
+      // second page-change notification while restoring the saved position.
       currentPageIndex = index
       sidecar?.lastPageIndex = index
       return
@@ -327,8 +327,26 @@ final class ReaderModel: ObservableObject {
     guard index != currentPageIndex else { return }
 
     currentPageIndex = index
-    pageVisits[index, default: 0] += 1
+    trackVisit(to: index)
     sidecar?.lastPageIndex = index
+    sidecar?.updatedAt = Date()
+    saveSidecar()
+  }
+
+  /// Counts the page as read once it has stayed on screen long enough.
+  private func trackVisit(to index: Int) {
+    visitTracker.show(pageIndex: index, at: Date())
+    visitCountTask?.cancel()
+    visitCountTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(PageVisitTracker.minimumDwell))
+      guard !Task.isCancelled else { return }
+      self?.countVisitIfRead()
+    }
+  }
+
+  private func countVisitIfRead() {
+    guard let index = visitTracker.pageToCount(at: Date()) else { return }
+    pageVisits[index, default: 0] += 1
     sidecar?.pageVisits = pageVisits
     sidecar?.updatedAt = Date()
     saveSidecar()
