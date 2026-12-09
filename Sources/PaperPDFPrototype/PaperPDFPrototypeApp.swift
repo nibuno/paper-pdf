@@ -30,6 +30,7 @@ extension FocusedValues {
 struct ReaderCommands: Commands {
   @FocusedValue(\.openPDFAction) private var openPDF
   @FocusedValue(\.recentPDFCommandContext) private var recentPDFs
+  @Binding var showsNotesPanel: Bool
 
   var body: some Commands {
     CommandGroup(replacing: .newItem) {
@@ -59,19 +60,26 @@ struct ReaderCommands: Commands {
         .disabled(recentPDFs?.entries.isEmpty ?? true)
       }
     }
+
+    CommandGroup(after: .sidebar) {
+      Toggle("メモパネル", isOn: $showsNotesPanel)
+        .keyboardShortcut("0", modifiers: [.command, .option])
+    }
   }
 }
 
 @main
 struct PaperPDFPrototypeApp: App {
+  @AppStorage("showsNotesPanel") private var showsNotesPanel = true
+
   var body: some Scene {
     WindowGroup("Paper PDF Prototype") {
-      ContentView()
+      ContentView(showsNotesPanel: $showsNotesPanel)
         .frame(minWidth: 980, minHeight: 680)
     }
     .defaultSize(width: 1220, height: 820)
     .commands {
-      ReaderCommands()
+      ReaderCommands(showsNotesPanel: $showsNotesPanel)
     }
   }
 }

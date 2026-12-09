@@ -9,6 +9,17 @@ enum PaperPalette {
   static let paper = CGColor(red: 0.965, green: 0.945, blue: 0.905, alpha: 1)
   /// Pure black ink is lifted to this warm dark grey to soften the contrast.
   static let ink = CGColor(red: 0.150, green: 0.135, blue: 0.120, alpha: 1)
+
+  static let notesPanel = notesSurface(light: 0.82, dark: 0.04)
+  static let notesEditor = notesSurface(light: 0.91, dark: 0.09)
+
+  private static func notesSurface(light: CGFloat, dark: CGFloat) -> NSColor {
+    NSColor(name: nil) { appearance in
+      let fraction = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+      let paperColor = NSColor(cgColor: paper) ?? .white
+      return desk.blended(withFraction: fraction, of: paperColor) ?? desk
+    }
+  }
 }
 
 /// A PDF page that is printed on paper rather than shown on a white screen.

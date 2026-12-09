@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
   @Environment(\.undoManager) private var undoManager
   @StateObject private var model = ReaderModel()
+  @Binding var showsNotesPanel: Bool
 
   var body: some View {
     VStack(spacing: 0) {
@@ -24,8 +25,10 @@ struct ContentView: View {
             }
           }
           .frame(minWidth: 620)
-          notesPanel
-            .frame(minWidth: 280, idealWidth: 330, maxWidth: 440)
+          if showsNotesPanel {
+            notesPanel
+              .frame(minWidth: 280, idealWidth: 330, maxWidth: 440)
+          }
         }
       }
 
@@ -109,10 +112,24 @@ struct ContentView: View {
           .font(.system(.body, design: .monospaced))
           .foregroundStyle(.secondary)
       }
+
+      Button {
+        showsNotesPanel.toggle()
+      } label: {
+        Image(systemName: "sidebar.right")
+      }
+      .buttonStyle(.borderless)
+      .accessibilityLabel(notesPanelAction)
+      .help(notesPanelAction)
+      .disabled(model.document == nil)
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
     .background(.bar)
+  }
+
+  private var notesPanelAction: String {
+    showsNotesPanel ? "メモパネルを隠す" : "メモパネルを表示"
   }
 
   private var emptyState: some View {
@@ -268,7 +285,7 @@ struct ContentView: View {
       .font(.body)
       .scrollContentBackground(.hidden)
       .padding(8)
-      .background(Color(nsColor: .textBackgroundColor))
+      .background(Color(nsColor: PaperPalette.notesEditor))
       .clipShape(RoundedRectangle(cornerRadius: 6))
       .overlay {
         RoundedRectangle(cornerRadius: 6)
@@ -319,7 +336,7 @@ struct ContentView: View {
       Spacer(minLength: 0)
     }
     .padding(16)
-    .background(Color(nsColor: .controlBackgroundColor))
+    .background(Color(nsColor: PaperPalette.notesPanel))
   }
 
   private var stickyNotesSection: some View {
