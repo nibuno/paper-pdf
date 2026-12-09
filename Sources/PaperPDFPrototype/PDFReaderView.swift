@@ -10,8 +10,9 @@ struct PDFReaderView: NSViewRepresentable {
     Coordinator(model: model)
   }
 
-  func makeNSView(context: Context) -> PencilPDFView {
-    let view = PencilPDFView()
+  func makeNSView(context: Context) -> PDFReaderSurface {
+    let surface = PDFReaderSurface()
+    let view = surface.pdfView
     view.autoScales = true
     view.displayMode = .singlePageContinuous
     view.displayDirection = .vertical
@@ -21,11 +22,12 @@ struct PDFReaderView: NSViewRepresentable {
     view.maxScaleFactor = 5
     view.backgroundColor = PaperPalette.desk
     view.pageOverlayViewProvider = view
-    context.coordinator.attach(to: view)
-    return view
+    context.coordinator.attach(to: surface)
+    return surface
   }
 
-  func updateNSView(_ view: PencilPDFView, context: Context) {
+  func updateNSView(_ surface: PDFReaderSurface, context: Context) {
+    let view = surface.pdfView
     view.isApplyingRepresentableUpdate = true
     defer {
       view.isApplyingRepresentableUpdate = false
@@ -57,20 +59,24 @@ struct PDFReaderView: NSViewRepresentable {
       readingLayout: model.readingLayout,
       preferredStickyNote: model.selectedStickyNote
     )
+    surface.readingLayout = model.readingLayout
   }
 
   @MainActor
   final class Coordinator: NSObject {
     private let model: ReaderModel
-    private weak var view: PencilPDFView?
+    private weak var surface: PDFReaderSurface?
+
+    private var view: PencilPDFView? { surface?.pdfView }
 
     init(model: ReaderModel) {
       self.model = model
       super.init()
     }
 
-    func attach(to view: PencilPDFView) {
-      self.view = view
+    func attach(to surface: PDFReaderSurface) {
+      self.surface = surface
+      let view = surface.pdfView
       view.onStrokeFinished = { [weak self] stroke in
         self?.model.addStroke(stroke)
       }
@@ -142,9 +148,20 @@ struct PDFReaderView: NSViewRepresentable {
         name: .PDFViewScaleChanged,
         object: view
       )
+      center.addObserver(
+        self,
+        selector: #selector(visiblePagesDidChange(_:)),
+        name: .PDFViewVisiblePagesChanged,
+        object: view
+      )
+    }
+
+    @objc private func visiblePagesDidChange(_ notification: Notification) {
+      surface?.invalidateSpreadShadow()
     }
 
     @objc private func pageDidChange(_ notification: Notification) {
+      surface?.invalidateSpreadShadow()
       guard let view,
         let document = view.document,
         let page = view.currentPage
@@ -174,6 +191,7 @@ struct PDFReaderView: NSViewRepresentable {
     }
 
     @objc private func scaleDidChange(_ notification: Notification) {
+      surface?.invalidateSpreadShadow()
       guard let view else { return }
       let scale = view.scaleFactor
       guard view.isApplyingRepresentableUpdate else {
@@ -193,6 +211,106 @@ struct PDFReaderView: NSViewRepresentable {
     deinit {
       NotificationCenter.default.removeObserver(self)
     }
+  }
+}
+
+@MainActor
+final class PDFReaderSurface: NSView {
+  let pdfView = PencilPDFView()
+  var readingLayout: ReadingLayout = .continuous {
+    didSet {
+      if readingLayout != oldValue {
+        needsLayout = true
+      }
+    }
+  }
+
+  private let spreadShadow = SpreadShadowView()
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.backgroundColor = PaperPalette.desk.cgColor
+    addSubview(pdfView)
+    addSubview(spreadShadow)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layout() {
+    super.layout()
+    // Inset the viewport so PDFKit's fit scale reserves room on the desk
+    // without introducing a break between the pages.
+    let inset: CGFloat = readingLayout == .twoPage ? 24 : 0
+    pdfView.frame = bounds.insetBy(dx: inset, dy: inset)
+    spreadShadow.frame = bounds
+    updateSpreadShadow()
+  }
+
+  func invalidateSpreadShadow() {
+    if readingLayout == .twoPage {
+      needsLayout = true
+    }
+  }
+
+  private func updateSpreadShadow() {
+    guard readingLayout == .twoPage else {
+      spreadShadow.isHidden = true
+      return
+    }
+
+    let pageRects = pdfView.visiblePages.map { page in
+      pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
+    }
+    let viewport = pdfView.bounds.insetBy(dx: -1, dy: -1)
+    guard !pageRects.isEmpty, pageRects.allSatisfy(viewport.contains) else {
+      spreadShadow.isHidden = true
+      return
+    }
+
+    spreadShadow.show(around: pageRects.map { spreadShadow.convert($0, from: pdfView) })
+  }
+}
+
+@MainActor
+private final class SpreadShadowView: NSView {
+  private let shadowLayer = CALayer()
+  private let deskMask = CAShapeLayer()
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.addSublayer(shadowLayer)
+    layer?.mask = deskMask
+    shadowLayer.shadowColor = NSColor.black.cgColor
+    shadowLayer.shadowOpacity = 0.48
+    shadowLayer.shadowRadius = 8
+    shadowLayer.shadowOffset = CGSize(width: 0, height: -3)
+    isHidden = true
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  func show(around pages: [CGRect]) {
+    let outline = CGMutablePath()
+    outline.addRects(pages)
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    shadowLayer.frame = bounds
+    shadowLayer.shadowPath = outline
+    deskMask.frame = bounds
+    deskMask.path = CGPath(rect: bounds, transform: nil).subtracting(outline)
+    CATransaction.commit()
+    isHidden = false
   }
 }
 
@@ -281,8 +399,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     case .twoPage: .twoUp
     }
     if newLayout == .twoPage {
-      // PDFKit's default left/right margins and page shadows create a visible
-      // gutter between the two pages. Keep only vertical breathing room.
+      // The surface provides the outer margin and shadow for the whole spread.
       displaysPageBreaks = true
       pageBreakMargins = NSEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
       pageShadowsEnabled = false

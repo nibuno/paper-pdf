@@ -117,7 +117,7 @@ final class ReaderModel: ObservableObject {
     }
   }
   @Published var drawingColor = StrokeColor.graphite
-  @Published var readingLayout: ReadingLayout = .continuous {
+  @Published var readingLayout: ReadingLayout {
     didSet {
       UserDefaults.standard.set(readingLayout.rawValue, forKey: "readingLayout")
       if document != nil {
@@ -149,11 +149,9 @@ final class ReaderModel: ObservableObject {
 
   init(recentPDFStore: RecentPDFStore = .applicationDefault()) {
     self.recentPDFStore = recentPDFStore
-    if let savedLayout = UserDefaults.standard.string(forKey: "readingLayout"),
-      let layout = ReadingLayout(rawValue: savedLayout)
-    {
-      readingLayout = layout
-    }
+    let layout = UserDefaults.standard.string(forKey: "readingLayout")
+      .flatMap(ReadingLayout.init(rawValue:)) ?? .continuous
+    _readingLayout = Published(initialValue: layout)
     recentPDFs = recentPDFStore.resolvedEntries()
   }
 
