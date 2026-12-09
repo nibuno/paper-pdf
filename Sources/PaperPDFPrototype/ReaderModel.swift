@@ -120,6 +120,9 @@ final class ReaderModel: ObservableObject {
   @Published var readingLayout: ReadingLayout = .continuous {
     didSet {
       UserDefaults.standard.set(readingLayout.rawValue, forKey: "readingLayout")
+      if document != nil {
+        trackVisit(to: currentPageIndex)
+      }
     }
   }
   @Published private(set) var zoomScaleFactor: CGFloat = 1
@@ -333,9 +336,13 @@ final class ReaderModel: ObservableObject {
     saveSidecar()
   }
 
-  /// Counts the page as read once it has stayed on screen long enough.
+  /// Counts the visible pages as read once they have stayed on screen long
+  /// enough. In a spread, both pages are being read.
   private func trackVisit(to index: Int) {
-    visitTracker.show(pageIndex: index, at: Date())
+    let visiblePages: Set<Int> = readingLayout == .twoPage
+      ? PageVisitTracker.spread(containing: index, pageCount: pageCount)
+      : [index]
+    visitTracker.show(pageIndices: visiblePages, at: Date())
     visitCountTask?.cancel()
     visitCountTask = Task { [weak self] in
       try? await Task.sleep(for: .seconds(PageVisitTracker.minimumDwell))
@@ -345,8 +352,11 @@ final class ReaderModel: ObservableObject {
   }
 
   private func countVisitIfRead() {
-    guard let index = visitTracker.pageToCount(at: Date()) else { return }
-    pageVisits[index, default: 0] += 1
+    let pages = visitTracker.pagesToCount(at: Date())
+    guard !pages.isEmpty else { return }
+    for index in pages {
+      pageVisits[index, default: 0] += 1
+    }
     sidecar?.pageVisits = pageVisits
     sidecar?.updatedAt = Date()
     saveSidecar()
