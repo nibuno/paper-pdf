@@ -136,9 +136,13 @@ struct ContentView: View {
 
   private var emptyState: some View {
     VStack(spacing: 18) {
-      Image(systemName: "book.pages")
-        .font(.system(size: 42, weight: .light))
-        .foregroundStyle(.secondary)
+      // The covers below show what this screen is for; the generic icon is
+      // only needed before any PDF has been opened.
+      if model.recentPDFs.isEmpty {
+        Image(systemName: "book.pages")
+          .font(.system(size: 42, weight: .light))
+          .foregroundStyle(.secondary)
+      }
       VStack(spacing: 6) {
         Text("読む本を選ぶ")
           .font(.title2)
@@ -147,28 +151,32 @@ struct ContentView: View {
       }
 
       if let latest = model.recentPDFs.first {
-        VStack(spacing: 14) {
-          Text("前回の続き")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        HStack(spacing: 22) {
+          PDFCoverView(url: latest.url, height: 150)
 
-          VStack(spacing: 4) {
-            Text(latest.displayName)
-              .font(.headline)
-              .lineLimit(2)
-              .multilineTextAlignment(.center)
-            Text(recentPDFDetail(latest))
+          VStack(alignment: .leading, spacing: 14) {
+            Text("前回の続き")
               .font(.caption)
               .foregroundStyle(.secondary)
-              .lineLimit(1)
-          }
 
-          Button("これを読む") {
-            model.openRecentPDF(id: latest.id)
+            VStack(alignment: .leading, spacing: 4) {
+              Text(latest.displayName)
+                .font(.headline)
+                .lineLimit(2)
+              Text(recentPDFDetail(latest))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+
+            Button("これを読む") {
+              model.openRecentPDF(id: latest.id)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .accessibilityHint("前回開いていたPDFを開きます")
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.large)
-          .accessibilityHint("前回開いていたPDFを開きます")
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 20)
@@ -209,8 +217,7 @@ struct ContentView: View {
       model.openRecentPDF(id: entry.id)
     } label: {
       HStack(spacing: 10) {
-        Image(systemName: "doc.richtext")
-          .foregroundStyle(.secondary)
+        PDFCoverView(url: entry.url, height: 44)
         VStack(alignment: .leading, spacing: 2) {
           Text(entry.displayName)
             .lineLimit(1)
