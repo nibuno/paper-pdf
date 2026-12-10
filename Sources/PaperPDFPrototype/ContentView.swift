@@ -74,10 +74,17 @@ struct ContentView: View {
         .disabled(model.document == nil)
         .help("鉛筆とペンの色を選びます")
       } else if model.interactionMode == .highlighter {
-        Label("黄色固定", systemImage: "circle.fill")
-          .font(.caption)
-          .foregroundStyle(Color.yellow)
-          .help("蛍光ペンは読み返しやすい黄色に固定しています")
+        // Only the swatch is yellow: yellow text is unreadable on the light bar.
+        HStack(spacing: 5) {
+          Circle()
+            .fill(highlighterColor)
+            .overlay(Circle().strokeBorder(.black.opacity(0.25), lineWidth: 0.5))
+            .frame(width: 12, height: 12)
+          Text("黄色固定")
+            .foregroundStyle(.secondary)
+        }
+        .font(.caption)
+        .help("蛍光ペンは読み返しやすい黄色に固定しています")
       }
 
       HStack(spacing: 3) {
@@ -529,6 +536,11 @@ struct ContentView: View {
       .map(String.init)?
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return oneLine.isEmpty ? "付箋 \(number)" : oneLine
+  }
+
+  private var highlighterColor: Color {
+    let yellow = StrokeColor.highlighterYellow
+    return Color(red: yellow.red, green: yellow.green, blue: yellow.blue)
   }
 
   private var drawingColorBinding: Binding<Color> {
