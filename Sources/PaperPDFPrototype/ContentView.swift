@@ -63,10 +63,9 @@ struct ContentView: View {
       ToolbarItemGroup(placement: .principal) {
         Picker("ツール", selection: $model.interactionMode) {
           ForEach(InteractionMode.allCases) { mode in
-            Label(mode.rawValue, systemImage: mode.symbolName)
-              .labelStyle(.iconOnly)
+            // Names, not icons: several tool icons look alike at this size.
+            Text(mode.rawValue)
               .tag(mode)
-              .help(mode.rawValue)
           }
         }
         .pickerStyle(.segmented)
@@ -109,7 +108,8 @@ struct ContentView: View {
         Button {
           showsNotesPanel.toggle()
         } label: {
-          Image(systemName: "sidebar.right")
+          Label("メモ", systemImage: "sidebar.right")
+            .labelStyle(.titleAndIcon)
         }
         .accessibilityLabel(notesPanelAction)
         .help(notesPanelAction)

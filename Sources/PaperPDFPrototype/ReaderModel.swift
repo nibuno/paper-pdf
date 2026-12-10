@@ -29,17 +29,6 @@ enum InteractionMode: String, CaseIterable, Identifiable {
     self == .pencil || self == .pen
   }
 
-  var symbolName: String {
-    switch self {
-    case .reading: "text.cursor"
-    case .pencil: "pencil"
-    case .pen: "pencil.tip"
-    case .highlighter: "highlighter"
-    case .eraser: "eraser"
-    case .stickyNote: "note.text"
-    }
-  }
-
   var strokeKind: StrokeKind? {
     switch self {
     case .reading: nil
