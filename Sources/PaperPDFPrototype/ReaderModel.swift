@@ -532,6 +532,10 @@ final class ReaderModel: ObservableObject {
     showActionResult("選択テキストをコピーしました")
   }
 
+  func dismissStatusMessage() {
+    statusMessage = nil
+  }
+
   private func showActionResult(_ message: String) {
     statusMessage = message
     statusDismissalTask = Task { [weak self] in

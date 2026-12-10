@@ -13,29 +13,35 @@ struct ContentView: View {
       controlBar
       Divider()
 
-      if model.document == nil {
-        emptyState
-      } else {
-        HSplitView {
-          HStack(spacing: 0) {
-            PDFReaderView(model: model)
-              .frame(minWidth: 548)
-            if !model.stickyNotes.isEmpty {
-              stickyNoteRail
+      Group {
+        if model.document == nil {
+          emptyState
+        } else {
+          HSplitView {
+            HStack(spacing: 0) {
+              PDFReaderView(model: model)
+                .frame(minWidth: 548)
+              if !model.stickyNotes.isEmpty {
+                stickyNoteRail
+              }
             }
-          }
-          .frame(minWidth: 620)
-          if showsNotesPanel {
-            notesPanel
-              .frame(minWidth: 280, idealWidth: 330, maxWidth: 440)
+            .frame(minWidth: 620)
+            if showsNotesPanel {
+              notesPanel
+                .frame(minWidth: 280, idealWidth: 330, maxWidth: 440)
+            }
           }
         }
       }
-
-      if let message = model.statusMessage {
-        Divider()
-        statusBar(message)
+      // Float the message over the page so showing it never resizes the reader.
+      .overlay(alignment: .top) {
+        if let message = model.statusMessage {
+          statusBanner(message)
+            .padding(.top, 10)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
       }
+      .animation(.easeOut(duration: 0.2), value: model.statusMessage)
     }
     .onOpenURL { model.handleOpenURL($0) }
     .onAppear { model.openCommandLineDocumentIfNeeded() }
@@ -588,14 +594,15 @@ struct ContentView: View {
     }
   }
 
-  private func statusBar(_ message: String) -> some View {
-    HStack {
-      Text(message)
-        .lineLimit(1)
-      Spacer()
-    }
-    .font(.caption)
-    .padding(.horizontal, 12)
-    .padding(.vertical, 7)
+  private func statusBanner(_ message: String) -> some View {
+    Text(message)
+      .font(.callout)
+      .lineLimit(2)
+      .padding(.horizontal, 14)
+      .padding(.vertical, 7)
+      .background(.regularMaterial, in: Capsule())
+      .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+      .onTapGesture { model.dismissStatusMessage() }
+      .help("クリックで閉じます")
   }
 }
