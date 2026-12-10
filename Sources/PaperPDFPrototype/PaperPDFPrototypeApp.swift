@@ -15,6 +15,16 @@ struct RecentPDFCommandContextKey: FocusedValueKey {
   typealias Value = RecentPDFCommandContext
 }
 
+struct ZoomCommandContext {
+  var zoomIn: () -> Void
+  var zoomOut: () -> Void
+  var fitToView: () -> Void
+}
+
+struct ZoomCommandContextKey: FocusedValueKey {
+  typealias Value = ZoomCommandContext
+}
+
 extension FocusedValues {
   var openPDFAction: (() -> Void)? {
     get { self[OpenPDFActionKey.self] }
@@ -25,11 +35,17 @@ extension FocusedValues {
     get { self[RecentPDFCommandContextKey.self] }
     set { self[RecentPDFCommandContextKey.self] = newValue }
   }
+
+  var zoomCommandContext: ZoomCommandContext? {
+    get { self[ZoomCommandContextKey.self] }
+    set { self[ZoomCommandContextKey.self] = newValue }
+  }
 }
 
 struct ReaderCommands: Commands {
   @FocusedValue(\.openPDFAction) private var openPDF
   @FocusedValue(\.recentPDFCommandContext) private var recentPDFs
+  @FocusedValue(\.zoomCommandContext) private var zoom
   @Binding var showsNotesPanel: Bool
 
   var body: some Commands {
@@ -64,6 +80,25 @@ struct ReaderCommands: Commands {
     CommandGroup(after: .sidebar) {
       Toggle("メモパネル", isOn: $showsNotesPanel)
         .keyboardShortcut("0", modifiers: [.command, .option])
+
+      Divider()
+      Button("拡大") {
+        zoom?.zoomIn()
+      }
+      .keyboardShortcut("+", modifiers: [.command])
+      .disabled(zoom == nil)
+
+      Button("縮小") {
+        zoom?.zoomOut()
+      }
+      .keyboardShortcut("-", modifiers: [.command])
+      .disabled(zoom == nil)
+
+      Button("画面に合わせる") {
+        zoom?.fitToView()
+      }
+      .keyboardShortcut("0", modifiers: [.command])
+      .disabled(zoom == nil)
     }
   }
 }
