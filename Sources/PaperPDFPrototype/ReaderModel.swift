@@ -29,17 +29,6 @@ enum InteractionMode: String, CaseIterable, Identifiable {
     self == .pencil || self == .pen
   }
 
-  var symbolName: String {
-    switch self {
-    case .reading: "text.cursor"
-    case .pencil: "pencil"
-    case .pen: "pencil.tip"
-    case .highlighter: "highlighter"
-    case .eraser: "eraser"
-    case .stickyNote: "note.text"
-    }
-  }
-
   var strokeKind: StrokeKind? {
     switch self {
     case .reading: nil
@@ -95,7 +84,6 @@ struct PDFPermissionSummary {
 final class ReaderModel: ObservableObject {
   @Published private(set) var document: PDFDocument?
   @Published private(set) var documentURL: URL?
-  @Published private(set) var documentFingerprint = ""
   @Published private(set) var sidecarURL: URL?
   @Published private(set) var strokes: [InkStroke] = []
   @Published private(set) var stickyNotes: [StickyNote] = []
@@ -118,18 +106,26 @@ final class ReaderModel: ObservableObject {
     }
   }
   @Published var drawingColor = StrokeColor.graphite
-  @Published var readingLayout: ReadingLayout = .continuous {
+  @Published var readingLayout: ReadingLayout {
     didSet {
       UserDefaults.standard.set(readingLayout.rawValue, forKey: "readingLayout")
+      if document != nil {
+        trackVisit(to: currentPageIndex)
+      }
     }
   }
   @Published private(set) var zoomScaleFactor: CGFloat = 1
-  @Published private(set) var statusMessage = "PDFを開いてください"
+  @Published private(set) var statusMessage: String? {
+    didSet { statusDismissalTask?.cancel() }
+  }
 
   private let store = SidecarStore()
   private let recentPDFStore: RecentPDFStore
   private var sidecar: DocumentSidecar?
   private var restoreTargetPageIndex: Int?
+  private var visitTracker = PageVisitTracker()
+  private var visitCountTask: Task<Void, Never>?
+  private var statusDismissalTask: Task<Void, Never>?
   private var commandLineDocumentOpenWasChecked = false
   private var securityScopedURL: URL?
   private var hasSecurityScopedAccess = false
@@ -145,11 +141,9 @@ final class ReaderModel: ObservableObject {
 
   init(recentPDFStore: RecentPDFStore = .applicationDefault()) {
     self.recentPDFStore = recentPDFStore
-    if let savedLayout = UserDefaults.standard.string(forKey: "readingLayout"),
-      let layout = ReadingLayout(rawValue: savedLayout)
-    {
-      readingLayout = layout
-    }
+    let layout = UserDefaults.standard.string(forKey: "readingLayout")
+      .flatMap(ReadingLayout.init(rawValue:)) ?? .continuous
+    _readingLayout = Published(initialValue: layout)
     recentPDFs = recentPDFStore.resolvedEntries()
   }
 
@@ -170,6 +164,8 @@ final class ReaderModel: ObservableObject {
       }
       return false
     }
+    // Set before any page is requested; PDFDocument creates pages lazily.
+    loadedDocument.delegate = PaperPageFactory.shared
 
     do {
       let (loadedSidecar, location) = try store.load(for: url)
@@ -184,7 +180,6 @@ final class ReaderModel: ObservableObject {
       hasSecurityScopedAccess = newURLHasSecurityScopedAccess
 
       sidecar = loadedSidecar
-      documentFingerprint = loadedSidecar.fingerprint
       sidecarURL = location
       strokes = loadedSidecar.strokes
       stickyNotes = loadedSidecar.stickyNotes
@@ -210,10 +205,10 @@ final class ReaderModel: ObservableObject {
       statusMessage =
         loadedDocument.isLocked
         ? "このPDFはロックされているため、読み取り専用で開きました"
-        : "線やメモは自動保存されます"
-      pageVisits[currentPageIndex, default: 0] += 1
+        : nil
+      visitTracker = PageVisitTracker()
+      trackVisit(to: currentPageIndex)
       sidecar?.openedCount += 1
-      sidecar?.pageVisits = pageVisits
       sidecar?.updatedAt = Date()
       saveSidecar()
 
@@ -305,7 +300,7 @@ final class ReaderModel: ObservableObject {
     do {
       try recentPDFStore.clear()
       recentPDFs = []
-      statusMessage = "最近開いたPDFの履歴を消去しました"
+      showActionResult("最近開いたPDFの履歴を消去しました")
     } catch {
       statusMessage = "最近開いたPDFの履歴を消去できませんでした"
     }
@@ -316,10 +311,8 @@ final class ReaderModel: ObservableObject {
     if let restoreTargetPageIndex {
       guard index == restoreTargetPageIndex else { return }
       self.restoreTargetPageIndex = nil
-      // Opening the document already recorded this page visit. PDFKit emits a
-      // second page-change notification while restoring the saved position;
-      // accepting the position without counting it prevents a first open from
-      // looking like a reread.
+      // Opening the document already started timing this page. PDFKit emits a
+      // second page-change notification while restoring the saved position.
       currentPageIndex = index
       sidecar?.lastPageIndex = index
       return
@@ -327,8 +320,33 @@ final class ReaderModel: ObservableObject {
     guard index != currentPageIndex else { return }
 
     currentPageIndex = index
-    pageVisits[index, default: 0] += 1
+    trackVisit(to: index)
     sidecar?.lastPageIndex = index
+    sidecar?.updatedAt = Date()
+    saveSidecar()
+  }
+
+  /// Counts the visible pages as read once they have stayed on screen long
+  /// enough. In a spread, both pages are being read.
+  private func trackVisit(to index: Int) {
+    let visiblePages: Set<Int> = readingLayout == .twoPage
+      ? PageVisitTracker.spread(containing: index, pageCount: pageCount)
+      : [index]
+    visitTracker.show(pageIndices: visiblePages, at: Date())
+    visitCountTask?.cancel()
+    visitCountTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(PageVisitTracker.minimumDwell))
+      guard !Task.isCancelled else { return }
+      self?.countVisitIfRead()
+    }
+  }
+
+  private func countVisitIfRead() {
+    let pages = visitTracker.pagesToCount(at: Date())
+    guard !pages.isEmpty else { return }
+    for index in pages {
+      pageVisits[index, default: 0] += 1
+    }
     sidecar?.pageVisits = pageVisits
     sidecar?.updatedAt = Date()
     saveSidecar()
@@ -346,21 +364,20 @@ final class ReaderModel: ObservableObject {
     strokes.append(stroke)
     sidecar?.strokes = strokes
     sidecar?.updatedAt = Date()
-    statusMessage = "保存済み"
     saveSidecar()
   }
 
   func removeStroke(id: UUID) {
     guard let index = strokes.firstIndex(where: { $0.id == id }) else { return }
     strokes.remove(at: index)
-    statusMessage = "線を取り消しました"
+    showActionResult("線を取り消しました")
     persistStrokes()
   }
 
   func restoreStroke(_ stroke: InkStroke) {
     guard !strokes.contains(where: { $0.id == stroke.id }) else { return }
     strokes.append(stroke)
-    statusMessage = "線をやり直しました"
+    showActionResult("線をやり直しました")
     persistStrokes()
   }
 
@@ -387,15 +404,14 @@ final class ReaderModel: ObservableObject {
     // best-effort restoration notification from initial document loading.
     restoreTargetPageIndex = nil
     selectedStickyNoteID = note.id
+    showActionResult("\(note.pageIndex + 1)ページ目の付箋へ移動しました")
     goToPageAction?(note.pageIndex)
-    statusMessage = "\(note.pageIndex + 1)ページ目の付箋へ移動しました"
   }
 
   func addStickyNote(_ note: StickyNote) {
     guard !stickyNotes.contains(where: { $0.id == note.id }) else { return }
     stickyNotes.append(note)
     selectedStickyNoteID = note.id
-    statusMessage = "保存済み"
     persistStickyNotes()
   }
 
@@ -405,7 +421,7 @@ final class ReaderModel: ObservableObject {
     if selectedStickyNoteID == id {
       selectedStickyNoteID = nil
     }
-    statusMessage = "付箋を削除しました"
+    showActionResult("付箋を削除しました")
     persistStickyNotes()
   }
 
@@ -413,7 +429,7 @@ final class ReaderModel: ObservableObject {
     guard !stickyNotes.contains(where: { $0.id == note.id }) else { return }
     stickyNotes.append(note)
     selectedStickyNoteID = note.id
-    statusMessage = "付箋を復元しました"
+    showActionResult("付箋を復元しました")
     persistStickyNotes()
   }
 
@@ -485,7 +501,7 @@ final class ReaderModel: ObservableObject {
       .joined(separator: " ")
     let addition = "> \(quote)"
     let updated = existing.isEmpty ? addition : "\(existing)\n\n\(addition)"
-    statusMessage = "選択テキストをページメモへ追加しました"
+    showActionResult("選択テキストをページメモへ追加しました")
     setNoteText(updated, for: currentPageIndex)
   }
 
@@ -502,7 +518,20 @@ final class ReaderModel: ObservableObject {
     let pasteboard = NSPasteboard.general
     pasteboard.clearContents()
     pasteboard.setString(selectedText, forType: .string)
-    statusMessage = "選択テキストをコピーしました"
+    showActionResult("選択テキストをコピーしました")
+  }
+
+  func dismissStatusMessage() {
+    statusMessage = nil
+  }
+
+  private func showActionResult(_ message: String) {
+    statusMessage = message
+    statusDismissalTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(4))
+      guard !Task.isCancelled else { return }
+      self?.statusMessage = nil
+    }
   }
 
   private func persistStrokes() {
