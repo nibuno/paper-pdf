@@ -1,9 +1,9 @@
 import AppKit
 import PaperPDFCore
 
-/// Shading drawn over a page: the gutter in a book-style spread, and a faint
-/// thumb mark near the outer bottom corner once a page has been reread. The
-/// paper itself is drawn by `PaperPage`.
+/// Drawn over a page: the gutter shade in a book-style spread, a faint thumb
+/// mark near the outer bottom corner once a page has been reread, and the
+/// page's sticky note markers. The paper itself is drawn by `PaperPage`.
 ///
 /// This view composites normally over the page, which is fine for soft dark
 /// shading but would wash out the text if it tinted the whole sheet.
@@ -13,11 +13,18 @@ final class PaperWearOverlayView: NSView {
 
   private var visitCount: Int
   private var gutterEdge: PaperEdge?
+  private var stickyMarkers: [StickyMarker]
 
-  init(pageIndex: Int, visitCount: Int, gutterEdge: PaperEdge?) {
+  init(
+    pageIndex: Int,
+    visitCount: Int,
+    gutterEdge: PaperEdge?,
+    stickyMarkers: [StickyMarker]
+  ) {
     self.pageIndex = pageIndex
     self.visitCount = visitCount
     self.gutterEdge = gutterEdge
+    self.stickyMarkers = stickyMarkers
     super.init(frame: .zero)
   }
 
@@ -27,6 +34,32 @@ final class PaperWearOverlayView: NSView {
   }
 
   override var isOpaque: Bool { false }
+
+  override func viewDidMoveToSuperview() {
+    super.viewDidMoveToSuperview()
+    paintPageBackground()
+    // PDFKit may build the page's layers after adding this overlay.
+    DispatchQueue.main.async { [weak self] in
+      self?.paintPageBackground()
+    }
+  }
+
+  override func layout() {
+    super.layout()
+    paintPageBackground()
+  }
+
+  /// PDFKit shows a plain white sheet until it has drawn a page, which flashes
+  /// when turning pages. Give that sheet the paper colour instead. If PDFKit's
+  /// private layer layout changes, this does nothing and the flash returns.
+  private func paintPageBackground() {
+    guard let sheet = superview?.layer?.sublayers?.first,
+      type(of: sheet) == CALayer.self,
+      let color = sheet.backgroundColor,
+      color != PaperPalette.paper
+    else { return }
+    sheet.backgroundColor = PaperPalette.paper
+  }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
     // The paper layer is visual only. Selection, drawing, and page navigation
@@ -43,6 +76,12 @@ final class PaperWearOverlayView: NSView {
   func update(gutterEdge: PaperEdge?) {
     guard self.gutterEdge != gutterEdge else { return }
     self.gutterEdge = gutterEdge
+    needsDisplay = true
+  }
+
+  func update(stickyMarkers: [StickyMarker]) {
+    guard self.stickyMarkers != stickyMarkers else { return }
+    self.stickyMarkers = stickyMarkers
     needsDisplay = true
   }
 
@@ -63,6 +102,7 @@ final class PaperWearOverlayView: NSView {
     context.clip(to: bounds)
     drawGutterShade(in: context)
     drawHandling(in: context)
+    drawStickyMarkers(in: context)
   }
 
   private func drawGutterShade(in context: CGContext) {
@@ -114,6 +154,55 @@ final class PaperWearOverlayView: NSView {
       options: []
     )
   }
+}
+
+extension PaperWearOverlayView {
+  /// Side of a sticky note marker in page points, so it scales with the page
+  /// like a real note stuck on paper.
+  static let stickyMarkerSize: CGFloat = 16
+
+  private func drawStickyMarkers(in context: CGContext) {
+    let size = Self.stickyMarkerSize
+    for marker in stickyMarkers {
+      let center = CGPoint(
+        x: bounds.minX + marker.location.x * bounds.width,
+        y: bounds.minY + marker.location.y * bounds.height
+      )
+      let rect = CGRect(
+        x: center.x - size / 2,
+        y: center.y - size / 2,
+        width: size,
+        height: size
+      )
+
+      context.saveGState()
+      context.setShadow(
+        offset: CGSize(width: 0.6, height: -1),
+        blur: 2.5,
+        color: NSColor(calibratedWhite: 0, alpha: 0.28).cgColor
+      )
+      context.setFillColor(NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.34, alpha: 1).cgColor)
+      context.fill(rect)
+      context.restoreGState()
+
+      // The glued strip along the top edge.
+      context.setFillColor(NSColor(calibratedRed: 0.90, green: 0.74, blue: 0.22, alpha: 0.55).cgColor)
+      context.fill(CGRect(x: rect.minX, y: rect.maxY - size * 0.22, width: size, height: size * 0.22))
+
+      if marker.isSelected {
+        context.setStrokeColor(NSColor.systemOrange.cgColor)
+        context.setLineWidth(1.5)
+        context.stroke(rect.insetBy(dx: -1.5, dy: -1.5))
+      }
+    }
+  }
+}
+
+/// A sticky note on a page, with its location as a fraction of the page size
+/// measured from the bottom-left corner.
+struct StickyMarker: Equatable {
+  var location: CGPoint
+  var isSelected: Bool
 }
 
 enum PaperEdge {

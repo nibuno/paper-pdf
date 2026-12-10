@@ -366,7 +366,7 @@ struct ContentView: View {
       }
 
       if notes.isEmpty {
-        Text("上の付箋ツールを選び、ページ上の残したい場所をクリックします。")
+        Text("ヘッダーの付箋ツールを選び、ページ上の残したい場所をクリックします。")
           .font(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)

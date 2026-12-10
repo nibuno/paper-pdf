@@ -40,7 +40,7 @@ struct PDFReaderView: NSViewRepresentable {
       view.prepareForDocumentChange()
       view.document = model.document
       view.sync(strokes: model.strokes)
-      view.sync(stickyNotes: model.stickyNotes)
+      view.sync(stickyNotes: model.stickyNotes, selectedID: model.selectedStickyNoteID)
 
       if let document = model.document,
         let page = document.page(at: restorePageIndex)
@@ -49,7 +49,7 @@ struct PDFReaderView: NSViewRepresentable {
       }
     } else {
       view.sync(strokes: model.strokes)
-      view.sync(stickyNotes: model.stickyNotes)
+      view.sync(stickyNotes: model.stickyNotes, selectedID: model.selectedStickyNoteID)
     }
 
     view.syncPaperWear(pageVisits: model.pageVisits)
@@ -338,6 +338,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var renderedAnnotations: [UUID: PDFAnnotation] = [:]
   private var storedStrokes: [InkStroke] = []
   private var storedStickyNotes: [StickyNote] = []
+  private var selectedStickyNoteID: UUID?
   private var storedPageVisits: [Int: Int] = [:]
   private var paperOverlays: [ObjectIdentifier: PaperWearOverlayView] = [:]
   private var erasedStrokeIDsDuringGesture: Set<UUID> = []
@@ -481,6 +482,15 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   override func mouseDown(with event: NSEvent) {
     let viewPoint = convert(event.locationInWindow, from: nil)
     let pointedPage = page(for: viewPoint, nearest: false)
+
+    // Clicking a note's marker selects it, instead of placing another note.
+    if interactionMode == .reading || interactionMode == .stickyNote,
+      let pointedPage,
+      let note = stickyNote(at: viewPoint, on: pointedPage)
+    {
+      onStickyNoteSelected?(note.id)
+      return
+    }
 
     guard interactionMode.editsAnnotations,
       let document,
@@ -646,6 +656,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     renderedAnnotations.removeAll()
     storedStrokes = []
     storedStickyNotes = []
+    selectedStickyNoteID = nil
     storedPageVisits = [:]
     paperOverlays.removeAll()
     erasedStrokeIDsDuringGesture.removeAll()
@@ -673,8 +684,45 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     }
   }
 
-  func sync(stickyNotes: [StickyNote]) {
+  func sync(stickyNotes: [StickyNote], selectedID: UUID?) {
+    guard storedStickyNotes != stickyNotes || selectedStickyNoteID != selectedID else { return }
     storedStickyNotes = stickyNotes
+    selectedStickyNoteID = selectedID
+
+    for overlay in paperOverlays.values {
+      overlay.update(stickyMarkers: stickyMarkers(forPageAt: overlay.pageIndex))
+    }
+  }
+
+  private func stickyMarkers(forPageAt pageIndex: Int) -> [StickyMarker] {
+    guard let page = document?.page(at: pageIndex) else { return [] }
+    let box = page.bounds(for: displayBox)
+    guard box.width > 0, box.height > 0 else { return [] }
+    return storedStickyNotes
+      .filter { $0.pageIndex == pageIndex }
+      .map { note in
+        StickyMarker(
+          location: CGPoint(
+            x: (CGFloat(note.position.x) - box.minX) / box.width,
+            y: (CGFloat(note.position.y) - box.minY) / box.height
+          ),
+          isSelected: note.id == selectedStickyNoteID
+        )
+      }
+  }
+
+  /// The sticky note whose marker is under a point in this view, if any.
+  private func stickyNote(at viewPoint: CGPoint, on page: PDFPage) -> StickyNote? {
+    guard let pageIndex = document?.index(for: page) else { return nil }
+    let point = convert(viewPoint, to: page)
+    let reach = PaperWearOverlayView.stickyMarkerSize / 2 + 2
+    return storedStickyNotes
+      .filter { note in
+        note.pageIndex == pageIndex
+          && abs(CGFloat(note.position.x) - point.x) <= reach
+          && abs(CGFloat(note.position.y) - point.y) <= reach
+      }
+      .last
   }
 
   func syncPaperWear(pageVisits: [Int: Int]) {
@@ -699,7 +747,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     let overlay = PaperWearOverlayView(
       pageIndex: pageIndex,
       visitCount: storedPageVisits[pageIndex, default: 0],
-      gutterEdge: gutterEdge(forPageAt: pageIndex)
+      gutterEdge: gutterEdge(forPageAt: pageIndex),
+      stickyMarkers: stickyMarkers(forPageAt: pageIndex)
     )
     paperOverlays[identifier] = overlay
     return overlay
