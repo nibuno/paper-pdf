@@ -66,6 +66,37 @@ final class PaperPage: PDFPage {
   }
 }
 
+/// Draws a page on paper into an image. PDFKit's own thumbnails skip
+/// `PaperPage`'s drawing, so they come out screen white.
+enum PaperRenderer {
+  static func image(of page: PDFPage, pixelHeight: CGFloat) -> CGImage? {
+    var pageSize = page.bounds(for: .cropBox).size
+    if page.rotation % 180 != 0 {
+      pageSize = CGSize(width: pageSize.height, height: pageSize.width)
+    }
+    guard pageSize.width > 0, pageSize.height > 0 else { return nil }
+    let scale = pixelHeight / pageSize.height
+    let width = Int((pageSize.width * scale).rounded())
+    let height = Int(pixelHeight.rounded())
+    guard let context = CGContext(
+      data: nil,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+    ) else { return nil }
+
+    context.setFillColor(.white)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    context.scaleBy(x: scale, y: scale)
+    page.transform(context, for: .cropBox)
+    page.draw(with: .cropBox, to: context)
+    return context.makeImage()
+  }
+}
+
 /// Makes every page of a document a `PaperPage`. PDFDocument keeps its delegate
 /// weakly, so documents share this one instance.
 final class PaperPageFactory: NSObject, PDFDocumentDelegate, Sendable {

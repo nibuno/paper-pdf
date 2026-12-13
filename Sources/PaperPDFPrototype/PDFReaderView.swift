@@ -341,6 +341,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var selectedStickyNoteID: UUID?
   private var storedPageVisits: [Int: Int] = [:]
   private var paperOverlays: [ObjectIdentifier: PaperWearOverlayView] = [:]
+  private var paperPreviews: PaperPreviewCache?
   private var erasedStrokeIDsDuringGesture: Set<UUID> = []
   private var readingLayout: ReadingLayout = .continuous
   private var scrollDelta: CGFloat = 0
@@ -659,6 +660,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     selectedStickyNoteID = nil
     storedPageVisits = [:]
     paperOverlays.removeAll()
+    paperPreviews = nil
     erasedStrokeIDsDuringGesture.removeAll()
     transientAnnotation = nil
     activePoints = []
@@ -739,19 +741,33 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     let pageIndex = document.index(for: page)
     guard pageIndex >= 0 else { return nil }
 
-    let identifier = ObjectIdentifier(page)
-    if let existing = paperOverlays[identifier] {
-      return existing
-    }
+    let previews = paperPreviews(for: document)
+    previews?.prefetch(around: pageIndex)
 
-    let overlay = PaperWearOverlayView(
+    let identifier = ObjectIdentifier(page)
+    let overlay = paperOverlays[identifier] ?? PaperWearOverlayView(
       pageIndex: pageIndex,
       visitCount: storedPageVisits[pageIndex, default: 0],
       gutterEdge: gutterEdge(forPageAt: pageIndex),
       stickyMarkers: stickyMarkers(forPageAt: pageIndex)
     )
     paperOverlays[identifier] = overlay
+    overlay.update(preview: previews?.image(forPageAt: pageIndex))
     return overlay
+  }
+
+  private func paperPreviews(for document: PDFDocument) -> PaperPreviewCache? {
+    if let paperPreviews { return paperPreviews }
+    guard let url = document.documentURL else { return nil }
+    let previews = PaperPreviewCache(url: url, pageCount: document.pageCount)
+    previews.onRender = { [weak self] pageIndex, image in
+      guard let self else { return }
+      for overlay in self.paperOverlays.values where overlay.pageIndex == pageIndex {
+        overlay.update(preview: image)
+      }
+    }
+    paperPreviews = previews
+    return previews
   }
 
   private func gutterEdge(forPageAt pageIndex: Int) -> PaperEdge? {

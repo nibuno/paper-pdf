@@ -14,6 +14,8 @@ final class PaperWearOverlayView: NSView {
   private var visitCount: Int
   private var gutterEdge: PaperEdge?
   private var stickyMarkers: [StickyMarker]
+  private var preview: CGImage?
+  private weak var previewLayer: CALayer?
 
   init(
     pageIndex: Int,
@@ -49,16 +51,45 @@ final class PaperWearOverlayView: NSView {
     paintPageBackground()
   }
 
-  /// PDFKit shows a plain white sheet until it has drawn a page, which flashes
-  /// when turning pages. Give that sheet the paper colour instead. If PDFKit's
-  /// private layer layout changes, this does nothing and the flash returns.
+  func update(preview: CGImage?) {
+    guard self.preview !== preview else { return }
+    self.preview = preview
+    paintPageBackground()
+  }
+
+  /// Until PDFKit has drawn a page, it shows a white sheet and a white
+  /// low-resolution preview, which flash when turning pages. Paint the sheet
+  /// as paper, and swap the preview for one on paper, or hide it until that
+  /// is ready. If PDFKit's private layer layout changes, this does nothing
+  /// and the flash returns.
   private func paintPageBackground() {
-    guard let sheet = superview?.layer?.sublayers?.first,
+    guard let sublayers = superview?.layer?.sublayers else { return }
+
+    if let sheet = sublayers.first,
       type(of: sheet) == CALayer.self,
       let color = sheet.backgroundColor,
       color != PaperPalette.paper
-    else { return }
-    sheet.backgroundColor = PaperPalette.paper
+    {
+      sheet.backgroundColor = PaperPalette.paper
+    }
+
+    // PDFKit may put its own preview back, for example after zooming.
+    if previewLayer == nil || previewLayer?.contents is NSImage {
+      previewLayer = sublayers.first { sublayer in
+        type(of: sublayer) == CALayer.self && sublayer.contents is NSImage
+      }
+    }
+    guard let previewLayer else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if let preview {
+      previewLayer.contents = preview
+      previewLayer.backgroundColor = PaperPalette.paper
+      previewLayer.isHidden = false
+    } else {
+      previewLayer.isHidden = true
+    }
+    CATransaction.commit()
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? {

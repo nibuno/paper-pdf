@@ -64,32 +64,6 @@ private final class PDFCoverCache {
     guard let document = PDFDocument(url: url), !document.isLocked else { return nil }
     document.delegate = PaperPageFactory.shared
     guard let page = document.page(at: 0) else { return nil }
-
-    // Draw the page ourselves: PDFPage.thumbnail(of:for:) bypasses
-    // PaperPage's drawing, so the cover would come out screen white.
-    var pageSize = page.bounds(for: .cropBox).size
-    if page.rotation % 180 != 0 {
-      pageSize = CGSize(width: pageSize.height, height: pageSize.width)
-    }
-    guard pageSize.width > 0, pageSize.height > 0 else { return nil }
-    let scale = pixelHeight / pageSize.height
-    let width = Int((pageSize.width * scale).rounded())
-    let height = Int(pixelHeight.rounded())
-    guard let context = CGContext(
-      data: nil,
-      width: width,
-      height: height,
-      bitsPerComponent: 8,
-      bytesPerRow: 0,
-      space: CGColorSpaceCreateDeviceRGB(),
-      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-    ) else { return nil }
-
-    context.setFillColor(.white)
-    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    context.scaleBy(x: scale, y: scale)
-    page.transform(context, for: .cropBox)
-    page.draw(with: .cropBox, to: context)
-    return context.makeImage()
+    return PaperRenderer.image(of: page, pixelHeight: pixelHeight)
   }
 }
