@@ -73,7 +73,7 @@ struct ContentView: View {
 
         // A fixed slot, so switching tools does not shift the controls.
         toolColor
-          .frame(width: 24)
+          .frame(width: 112, alignment: .leading)
       }
 
       ToolbarItemGroup(placement: .primaryAction) {
@@ -124,12 +124,11 @@ struct ContentView: View {
         .labelsHidden()
         .help("鉛筆とペンの色を選びます")
     } else if model.interactionMode == .highlighter {
-      Circle()
-        .fill(highlighterColor)
-        .overlay(Circle().strokeBorder(.black.opacity(0.25), lineWidth: 0.5))
-        .frame(width: 14, height: 14)
-        .accessibilityLabel("黄色固定")
-        .help("蛍光ペンは読み返しやすい黄色に固定しています")
+      HStack(spacing: 6) {
+        ForEach(HighlighterInk.allCases) { ink in
+          highlighterSwatch(ink)
+        }
+      }
     } else {
       Color.clear
     }
@@ -530,9 +529,25 @@ struct ContentView: View {
     return oneLine.isEmpty ? "付箋 \(number)" : oneLine
   }
 
-  private var highlighterColor: Color {
-    let yellow = StrokeColor.highlighterYellow
-    return Color(red: yellow.red, green: yellow.green, blue: yellow.blue)
+  private func highlighterSwatch(_ ink: HighlighterInk) -> some View {
+    let isSelected = model.highlighterInk == ink
+    return Button {
+      model.highlighterInk = ink
+    } label: {
+      Circle()
+        .fill(Color(red: ink.color.red, green: ink.color.green, blue: ink.color.blue))
+        .overlay(Circle().strokeBorder(.black.opacity(0.25), lineWidth: 0.5))
+        .frame(width: 14, height: 14)
+        .padding(2)
+        .overlay {
+          Circle()
+            .strokeBorder(Color.primary.opacity(isSelected ? 0.7 : 0), lineWidth: 1.5)
+        }
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(ink.rawValue)
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
+    .help("蛍光ペンの色: \(ink.rawValue)")
   }
 
   private var drawingColorBinding: Binding<Color> {

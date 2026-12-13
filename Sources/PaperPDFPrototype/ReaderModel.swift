@@ -4,6 +4,28 @@ import Foundation
 import PDFKit
 import PaperPDFCore
 
+/// Highlighter colours. A fixed set, so every colour stays light enough to
+/// read the text through.
+enum HighlighterInk: String, CaseIterable, Identifiable {
+  case yellow = "黄"
+  case pink = "ピンク"
+  case green = "緑"
+  case blue = "青"
+  case orange = "オレンジ"
+
+  var id: Self { self }
+
+  var color: StrokeColor {
+    switch self {
+    case .yellow: .highlighterYellow
+    case .pink: StrokeColor(red: 1.0, green: 0.42, blue: 0.62)
+    case .green: StrokeColor(red: 0.38, green: 0.82, blue: 0.30)
+    case .blue: StrokeColor(red: 0.30, green: 0.62, blue: 1.0)
+    case .orange: StrokeColor(red: 1.0, green: 0.55, blue: 0.12)
+    }
+  }
+}
+
 enum InteractionMode: String, CaseIterable, Identifiable {
   case reading = "読む"
   case pencil = "鉛筆"
@@ -106,6 +128,7 @@ final class ReaderModel: ObservableObject {
     }
   }
   @Published var drawingColor = StrokeColor.graphite
+  @Published var highlighterInk = HighlighterInk.yellow
   @Published var readingLayout: ReadingLayout {
     didSet {
       UserDefaults.standard.set(readingLayout.rawValue, forKey: "readingLayout")
@@ -261,7 +284,7 @@ final class ReaderModel: ObservableObject {
   }
 
   var activeDrawingColor: StrokeColor {
-    interactionMode == .highlighter ? .highlighterYellow : drawingColor
+    interactionMode == .highlighter ? highlighterInk.color : drawingColor
   }
 
   func openCommandLineDocumentIfNeeded() {
