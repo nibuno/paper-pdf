@@ -172,6 +172,10 @@ git push origin v0.1.0
 - 図やコードブロックへの矩形メモ
 - ページ滞在時間を使った、読み飛ばしと読書の区別
 
+## 設計メモ
+
+- [コピーできないPDFと右クリックメニュー](docs/copy-restriction.md)
+
 ## ライセンス
 
 MIT License（[LICENSE](LICENSE)）。
