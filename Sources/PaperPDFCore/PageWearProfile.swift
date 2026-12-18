@@ -1,45 +1,28 @@
 import Foundation
 
+/// How much handling shows on a page. The paper itself is drawn on every page;
+/// rereading only adds a faint thumb mark at the outer bottom corner.
 public struct PageWearProfile: Equatable, Sendable {
-  public let stage: Int
-  public let paperToneAlpha: Double
-  public let edgeDullnessAlpha: Double
-  public let edgeDepthFraction: Double
-  public let textureAlpha: Double
-  public let shadowOpacity: Double
+  /// Visits at which the mark stops growing.
+  public static let saturationVisits = 16
+  public static let maximumHandlingAlpha = 0.22
+
+  /// 0 for a page read once, rising smoothly to 1 at `saturationVisits`.
+  public let handling: Double
 
   public init(visitCount: Int) {
     let visits = max(visitCount, 0)
-
-    switch visits {
-    case ..<2:
-      stage = 0
-      paperToneAlpha = 0
-      edgeDullnessAlpha = 0
-      edgeDepthFraction = 0
-      textureAlpha = 0
-      shadowOpacity = 0
-    case 2..<4:
-      stage = 1
-      paperToneAlpha = 0.040
-      edgeDullnessAlpha = 0.060
-      edgeDepthFraction = 0.030
-      textureAlpha = 0.018
-      shadowOpacity = 0.05
-    case 4..<8:
-      stage = 2
-      paperToneAlpha = 0.075
-      edgeDullnessAlpha = 0.110
-      edgeDepthFraction = 0.045
-      textureAlpha = 0.032
-      shadowOpacity = 0.08
-    default:
-      stage = 3
-      paperToneAlpha = 0.120
-      edgeDullnessAlpha = 0.180
-      edgeDepthFraction = 0.060
-      textureAlpha = 0.050
-      shadowOpacity = 0.11
+    guard visits >= 2 else {
+      handling = 0
+      return
     }
+    // Logarithmic so the first rereads are noticeable and later ones settle,
+    // without the jumps between adjacent pages that discrete stages produced.
+    let progress = log2(Double(visits)) / log2(Double(Self.saturationVisits))
+    handling = min(progress, 1)
+  }
+
+  public var handlingAlpha: Double {
+    handling * Self.maximumHandlingAlpha
   }
 }

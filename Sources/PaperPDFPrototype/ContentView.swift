@@ -6,76 +6,83 @@ import UniformTypeIdentifiers
 struct ContentView: View {
   @Environment(\.undoManager) private var undoManager
   @StateObject private var model = ReaderModel()
+  @Binding var showsNotesPanel: Bool
+  @State private var notesTab = NotesTab.pageNote
 
   var body: some View {
     VStack(spacing: 0) {
-      controlBar
-      Divider()
-
-      if model.document == nil {
-        emptyState
-      } else {
-        HSplitView {
-          HStack(spacing: 0) {
-            PDFReaderView(model: model)
-              .frame(minWidth: 548)
-            if !model.stickyNotes.isEmpty {
+      Group {
+        if model.document == nil {
+          emptyState
+        } else {
+          HSplitView {
+            // The rail stays while a PDF is open, even with no notes, so
+            // adding the first note does not squeeze the pages sideways.
+            HStack(spacing: 0) {
+              PDFReaderView(model: model)
+                .frame(minWidth: 548)
               stickyNoteRail
             }
+            .frame(minWidth: 620)
+            if showsNotesPanel {
+              notesPanel
+                .frame(minWidth: 280, idealWidth: 330, maxWidth: 440)
+            }
           }
-          .frame(minWidth: 620)
-          notesPanel
-            .frame(minWidth: 280, idealWidth: 330, maxWidth: 440)
         }
       }
-
-      Divider()
-      statusBar
+      // Float the message over the page so showing it never resizes the reader.
+      .overlay(alignment: .top) {
+        if let message = model.statusMessage {
+          statusBanner(message)
+            .padding(.top, 10)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+      }
+      .animation(.easeOut(duration: 0.2), value: model.statusMessage)
     }
+    .navigationTitle(model.documentURL?.lastPathComponent ?? "Paper PDF Prototype")
+    .navigationSubtitle(pageLabel)
+    .toolbar { readerToolbar }
     .onOpenURL { model.handleOpenURL($0) }
     .onAppear { model.openCommandLineDocumentIfNeeded() }
     .focusedSceneValue(\.openPDFAction) {
       choosePDF()
     }
     .focusedSceneValue(\.recentPDFCommandContext, recentPDFCommandContext)
+    .focusedSceneValue(\.zoomCommandContext, zoomCommandContext)
   }
 
-  private var controlBar: some View {
-    HStack(spacing: 12) {
-      Picker("ツール", selection: $model.interactionMode) {
-        ForEach(InteractionMode.allCases) { mode in
-          Label(mode.rawValue, systemImage: mode.symbolName)
-            .tag(mode)
-            .help(mode.rawValue)
+  private var pageLabel: String {
+    model.pageCount > 0 ? "\(model.currentPageIndex + 1) / \(model.pageCount)ページ" : ""
+  }
+
+  /// Reader controls live in the window toolbar, only while a PDF is open.
+  @ToolbarContentBuilder
+  private var readerToolbar: some ToolbarContent {
+    if model.document != nil {
+      ToolbarItemGroup(placement: .principal) {
+        Picker("ツール", selection: $model.interactionMode) {
+          ForEach(InteractionMode.allCases) { mode in
+            // Names, not icons: several tool icons look alike at this size.
+            Text(mode.rawValue)
+              .tag(mode)
+          }
         }
-      }
-      .pickerStyle(.segmented)
-      .frame(width: 400)
-      .disabled(model.document == nil)
+        .pickerStyle(.segmented)
+        .labelsHidden()
 
-      if model.interactionMode.allowsColorSelection {
-        ColorPicker(
-          "色",
-          selection: drawingColorBinding,
-          supportsOpacity: false
-        )
-        .fixedSize()
-        .disabled(model.document == nil)
-        .help("鉛筆とペンの色を選びます")
-      } else if model.interactionMode == .highlighter {
-        Label("黄色固定", systemImage: "circle.fill")
-          .font(.caption)
-          .foregroundStyle(Color.yellow)
-          .help("蛍光ペンは読み返しやすい黄色に固定しています")
+        // A fixed slot, so switching tools does not shift the controls.
+        toolColor
+          .frame(width: 250, alignment: .leading)
       }
 
-      HStack(spacing: 3) {
+      ToolbarItemGroup(placement: .primaryAction) {
         Button {
           undoManager?.undo()
         } label: {
           Image(systemName: "arrow.uturn.backward")
         }
-        .buttonStyle(.borderless)
         .accessibilityLabel("取り消す")
         .help("1つ前の操作に戻ります（Command-Z）")
 
@@ -84,42 +91,73 @@ struct ContentView: View {
         } label: {
           Image(systemName: "arrow.uturn.forward")
         }
-        .buttonStyle(.borderless)
         .accessibilityLabel("やり直す")
         .help("取り消した操作を1つ先へ進めます（Shift-Command-Z）")
-      }
-      .disabled(model.document == nil)
 
-      Picker("表示", selection: $model.readingLayout) {
-        ForEach(ReadingLayout.allCases) { layout in
-          Text(layout.label).tag(layout)
+        Picker("表示", selection: $model.readingLayout) {
+          ForEach(ReadingLayout.allCases) { layout in
+            Text(layout.label).tag(layout)
+          }
         }
-      }
-      .frame(width: 145)
-      .disabled(model.document == nil)
-      .help("連続スクロール、1ページ送り、見開きを切り替えます")
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .fixedSize()
+        .help("連続スクロール、1ページ送り、見開きを切り替えます")
 
-      zoomControls
-        .disabled(model.document == nil)
+        zoomMenu
 
-      Spacer()
-
-      if model.pageCount > 0 {
-        Text("\(model.currentPageIndex + 1) / \(model.pageCount)ページ")
-          .font(.system(.body, design: .monospaced))
-          .foregroundStyle(.secondary)
+        Button {
+          showsNotesPanel.toggle()
+        } label: {
+          Label("メモ", systemImage: "sidebar.right")
+            .labelStyle(.titleAndIcon)
+        }
+        .accessibilityLabel(notesPanelAction)
+        .help(notesPanelAction)
       }
     }
-    .padding(.horizontal, 14)
-    .padding(.vertical, 10)
-    .background(.bar)
+  }
+
+  @ViewBuilder
+  private var toolColor: some View {
+    if model.interactionMode.allowsColorSelection {
+      ColorPicker("色", selection: drawingColorBinding, supportsOpacity: false)
+        .labelsHidden()
+        .help("鉛筆とペンの色を選びます")
+    } else if model.interactionMode == .highlighter {
+      HStack(spacing: 10) {
+        HStack(spacing: 6) {
+          ForEach(HighlighterInk.allCases) { ink in
+            highlighterSwatch(ink)
+          }
+        }
+        Picker("引き方", selection: $model.highlighterFollowsText) {
+          Text("手書き").tag(false)
+          Text("文字に沿う").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .help("手で自由に引くか、選んだ文字に沿ってまっすぐ引くかを選びます")
+      }
+    } else {
+      Color.clear
+    }
+  }
+
+  private var notesPanelAction: String {
+    showsNotesPanel ? "メモパネルを隠す" : "メモパネルを表示"
   }
 
   private var emptyState: some View {
     VStack(spacing: 18) {
-      Image(systemName: "book.pages")
-        .font(.system(size: 42, weight: .light))
-        .foregroundStyle(.secondary)
+      // The covers below show what this screen is for; the generic icon is
+      // only needed before any PDF has been opened.
+      if model.recentPDFs.isEmpty {
+        Image(systemName: "book.pages")
+          .font(.system(size: 42, weight: .light))
+          .foregroundStyle(.secondary)
+      }
       VStack(spacing: 6) {
         Text("読む本を選ぶ")
           .font(.title2)
@@ -128,28 +166,32 @@ struct ContentView: View {
       }
 
       if let latest = model.recentPDFs.first {
-        VStack(spacing: 14) {
-          Text("前回の続き")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        HStack(spacing: 22) {
+          PDFCoverView(url: latest.url, height: 150)
 
-          VStack(spacing: 4) {
-            Text(latest.displayName)
-              .font(.headline)
-              .lineLimit(2)
-              .multilineTextAlignment(.center)
-            Text(recentPDFDetail(latest))
+          VStack(alignment: .leading, spacing: 14) {
+            Text("前回の続き")
               .font(.caption)
               .foregroundStyle(.secondary)
-              .lineLimit(1)
-          }
 
-          Button("これを読む") {
-            model.openRecentPDF(id: latest.id)
+            VStack(alignment: .leading, spacing: 4) {
+              Text(latest.displayName)
+                .font(.headline)
+                .lineLimit(2)
+              Text(recentPDFDetail(latest))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+
+            Button("これを読む") {
+              model.openRecentPDF(id: latest.id)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .accessibilityHint("前回開いていたPDFを開きます")
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.large)
-          .accessibilityHint("前回開いていたPDFを開きます")
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 20)
@@ -190,8 +232,7 @@ struct ContentView: View {
       model.openRecentPDF(id: entry.id)
     } label: {
       HStack(spacing: 10) {
-        Image(systemName: "doc.richtext")
-          .foregroundStyle(.secondary)
+        PDFCoverView(url: entry.url, height: 44)
         VStack(alignment: .leading, spacing: 2) {
           Text(entry.displayName)
             .lineLimit(1)
@@ -251,75 +292,157 @@ struct ContentView: View {
 
   private var notesPanel: some View {
     VStack(alignment: .leading, spacing: 14) {
-      VStack(alignment: .leading, spacing: 3) {
-        Text("ページメモ")
-          .font(.headline)
-        Text("\(model.currentPageIndex + 1)ページ目")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-      }
-
-      TextEditor(
-        text: Binding(
-          get: { model.noteText(for: model.currentPageIndex) },
-          set: { model.setNoteText($0, for: model.currentPageIndex) }
-        )
-      )
-      .font(.body)
-      .scrollContentBackground(.hidden)
-      .padding(8)
-      .background(Color(nsColor: .textBackgroundColor))
-      .clipShape(RoundedRectangle(cornerRadius: 6))
-      .overlay {
-        RoundedRectangle(cornerRadius: 6)
-          .stroke(Color(nsColor: .separatorColor))
-      }
-      .frame(minHeight: 130)
-
-      Divider()
-
-      stickyNotesSection
-
-      VStack(alignment: .leading, spacing: 8) {
-        Text("選択テキスト")
-          .font(.headline)
-
-        if model.selectedText.isEmpty {
-          Text("PDF本文をドラッグして、引用したい部分を選択してください。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        } else {
-          Text(model.selectedText)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(4)
+      Picker("表示する内容", selection: $notesTab) {
+        ForEach(NotesTab.allCases) { tab in
+          Text(tab.rawValue).tag(tab)
         }
-
-        if !model.permissions.allowsCopying {
-          Label(
-            "このPDFはコピー不許可のため、本文のコピーとメモ引用は利用できません。ページメモは手入力できます。",
-            systemImage: "lock.fill"
-          )
-          .font(.caption)
-          .foregroundStyle(.orange)
-          .fixedSize(horizontal: false, vertical: true)
-        }
-
-        HStack {
-          Button("コピー") {
-            model.copySelection()
-          }
-          Button("選択部分をメモへ追加") {
-            model.appendSelectionToCurrentNote()
-          }
-        }
-        .disabled(model.selectedText.isEmpty || !model.permissions.allowsCopying)
       }
+      .pickerStyle(.segmented)
+      .labelsHidden()
 
-      Spacer(minLength: 0)
+      switch notesTab {
+      case .pageNote:
+        pageNoteContent
+      case .highlights:
+        highlightsContent
+      }
     }
     .padding(16)
-    .background(Color(nsColor: .controlBackgroundColor))
+    .background(Color(nsColor: PaperPalette.notesPanel))
+  }
+
+  @ViewBuilder
+  private var pageNoteContent: some View {
+    Text("\(model.currentPageIndex + 1)ページ目")
+      .font(.headline)
+
+    TextEditor(
+      text: Binding(
+        get: { model.noteText(for: model.currentPageIndex) },
+        set: { model.setNoteText($0, for: model.currentPageIndex) }
+      )
+    )
+    .font(.body)
+    .scrollContentBackground(.hidden)
+    .padding(8)
+    .background(Color(nsColor: PaperPalette.notesEditor))
+    .clipShape(RoundedRectangle(cornerRadius: 6))
+    .overlay {
+      RoundedRectangle(cornerRadius: 6)
+        .stroke(Color(nsColor: .separatorColor))
+    }
+    .frame(minHeight: 130)
+
+    Divider()
+
+    stickyNotesSection
+
+    if model.permissions.allowsCopying {
+      selectionSection
+    }
+
+    Spacer(minLength: 0)
+  }
+
+  private var highlightsContent: some View {
+    let highlights = model.textHighlights
+    return VStack(alignment: .leading, spacing: 8) {
+      Text("\(highlights.count)件")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+
+      if highlights.isEmpty {
+        Text("蛍光ペンを「文字に沿う」にして文字を選ぶと、ここに並びます。")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+      } else {
+        ScrollView(.vertical) {
+          LazyVStack(alignment: .leading, spacing: 4) {
+            ForEach(highlights) { highlight in
+              highlightRow(highlight)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private func highlightRow(_ highlight: InkStroke) -> some View {
+    let color = highlight.color ?? .highlighterYellow
+    let isCurrentPage = highlight.pageIndex == model.currentPageIndex
+
+    return Button {
+      model.navigateToHighlight(highlight)
+    } label: {
+      HStack(alignment: .top, spacing: 8) {
+        RoundedRectangle(cornerRadius: 1.5)
+          .fill(Color(red: color.red, green: color.green, blue: color.blue))
+          .frame(width: 4)
+        VStack(alignment: .leading, spacing: 3) {
+          Text("\(highlight.pageIndex + 1)ページ")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          if let text = highlight.text {
+            Text(text)
+              .lineLimit(4)
+              .multilineTextAlignment(.leading)
+          } else {
+            Text("このPDFはコピーできないため、文字は残していません")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(8)
+      .background(
+        Color(nsColor: PaperPalette.notesEditor).opacity(isCurrentPage ? 1 : 0.45),
+        in: RoundedRectangle(cornerRadius: 6)
+      )
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .contextMenu {
+      if highlight.text != nil {
+        Button("ページメモに写す") {
+          model.appendHighlightToPageNote(highlight)
+        }
+        Button("コピー") {
+          model.copyHighlight(highlight)
+        }
+      }
+    }
+    .help("\(highlight.pageIndex + 1)ページへ移動")
+  }
+
+  private var selectionSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("選択テキスト")
+        .font(.headline)
+
+      if model.selectedText.isEmpty {
+        Text("PDF本文をドラッグして、引用したい部分を選択してください。")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else {
+        Text(model.selectedText)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(4)
+      }
+
+      HStack {
+        Button("コピー") {
+          model.copySelection()
+        }
+        Button("選択部分をメモへ追加") {
+          model.appendSelectionToCurrentNote()
+        }
+      }
+      .disabled(model.selectedText.isEmpty)
+    }
   }
 
   private var stickyNotesSection: some View {
@@ -339,7 +462,7 @@ struct ContentView: View {
       }
 
       if notes.isEmpty {
-        Text("上の付箋ツールを選び、ページ上の残したい場所をクリックします。")
+        Text("ヘッダーの付箋ツールを選び、ページ上の残したい場所をクリックします。")
           .font(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -419,7 +542,7 @@ struct ContentView: View {
       .scrollIndicators(.hidden)
     }
     .frame(width: 72)
-    .background(Color(nsColor: NSColor(calibratedWhite: 0.16, alpha: 1)))
+    .background(Color(nsColor: PaperPalette.desk))
     .overlay(alignment: .leading) {
       Rectangle()
         .fill(Color.white.opacity(0.08))
@@ -503,6 +626,27 @@ struct ContentView: View {
     return oneLine.isEmpty ? "付箋 \(number)" : oneLine
   }
 
+  private func highlighterSwatch(_ ink: HighlighterInk) -> some View {
+    let isSelected = model.highlighterInk == ink
+    return Button {
+      model.highlighterInk = ink
+    } label: {
+      Circle()
+        .fill(Color(red: ink.color.red, green: ink.color.green, blue: ink.color.blue))
+        .overlay(Circle().strokeBorder(.black.opacity(0.25), lineWidth: 0.5))
+        .frame(width: 14, height: 14)
+        .padding(2)
+        .overlay {
+          Circle()
+            .strokeBorder(Color.primary.opacity(isSelected ? 0.7 : 0), lineWidth: 1.5)
+        }
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(ink.rawValue)
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
+    .help("蛍光ペンの色: \(ink.rawValue)")
+  }
+
   private var drawingColorBinding: Binding<Color> {
     Binding(
       get: {
@@ -523,57 +667,60 @@ struct ContentView: View {
     )
   }
 
-  private var zoomControls: some View {
-    HStack(spacing: 3) {
-      Button {
-        model.zoomOut()
-      } label: {
-        Image(systemName: "minus.magnifyingglass")
-      }
-      .buttonStyle(.borderless)
-      .accessibilityLabel("縮小")
-      .help("縮小")
+  private var zoomCommandContext: ZoomCommandContext? {
+    guard model.document != nil else { return nil }
+    return ZoomCommandContext(
+      zoomIn: { model.zoomIn() },
+      zoomOut: { model.zoomOut() },
+      fitToView: { model.fitToView() }
+    )
+  }
 
-      Menu {
-        Button("画面に合わせる") {
-          model.fitToView()
-        }
-        Button("実寸（100%）") {
-          model.setZoomScale(1)
-        }
-        Divider()
-        ForEach([0.5, 0.75, 1.25, 1.5, 2.0], id: \.self) { scale in
-          Button("\(Int(scale * 100))%") {
-            model.setZoomScale(scale)
-          }
-        }
-      } label: {
-        Text("\(Int((model.zoomScaleFactor * 100).rounded()))%")
-          .font(.system(.caption, design: .monospaced))
-          .frame(minWidth: 44)
-      }
-      .menuStyle(.borderlessButton)
-      .help("倍率を選択")
-
-      Button {
+  private var zoomMenu: some View {
+    Menu {
+      Button("拡大（Command-+）") {
         model.zoomIn()
-      } label: {
-        Image(systemName: "plus.magnifyingglass")
       }
-      .buttonStyle(.borderless)
-      .accessibilityLabel("拡大")
-      .help("拡大")
+      Button("縮小（Command--）") {
+        model.zoomOut()
+      }
+      Divider()
+      Button("画面に合わせる（Command-0）") {
+        model.fitToView()
+      }
+      Button("実寸（100%）") {
+        model.setZoomScale(1)
+      }
+      Divider()
+      ForEach([0.5, 0.75, 1.25, 1.5, 2.0], id: \.self) { scale in
+        Button("\(Int(scale * 100))%") {
+          model.setZoomScale(scale)
+        }
+      }
+    } label: {
+      Text("\(Int((model.zoomScaleFactor * 100).rounded()))%")
+        .font(.system(.body, design: .monospaced))
     }
+    .fixedSize()
+    .help("倍率を選びます")
   }
 
-  private var statusBar: some View {
-    HStack {
-      Text(model.statusMessage)
-        .lineLimit(1)
-      Spacer()
-    }
-    .font(.caption)
-    .padding(.horizontal, 12)
-    .padding(.vertical, 7)
+  private func statusBanner(_ message: String) -> some View {
+    Text(message)
+      .font(.callout)
+      .lineLimit(2)
+      .padding(.horizontal, 14)
+      .padding(.vertical, 7)
+      .background(.regularMaterial, in: Capsule())
+      .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+      .onTapGesture { model.dismissStatusMessage() }
+      .help("クリックで閉じます")
   }
+}
+
+private enum NotesTab: String, CaseIterable, Identifiable {
+  case pageNote = "ページメモ"
+  case highlights = "線を引いたところ"
+
+  var id: Self { self }
 }
