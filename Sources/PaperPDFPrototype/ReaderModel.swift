@@ -425,6 +425,43 @@ final class ReaderModel: ObservableObject {
     selectedStickyNoteID = id
   }
 
+  /// Highlights laid along text, in reading order.
+  var textHighlights: [InkStroke] {
+    strokes.filter(\.followsText).sorted { lhs, rhs in
+      if lhs.pageIndex != rhs.pageIndex {
+        return lhs.pageIndex < rhs.pageIndex
+      }
+      // PDF coordinates grow upward; higher lines come first on a page.
+      return Self.top(of: lhs) > Self.top(of: rhs)
+    }
+  }
+
+  private static func top(of highlight: InkStroke) -> Double {
+    highlight.textLines?.map { $0.y + $0.height }.max() ?? 0
+  }
+
+  func navigateToHighlight(_ highlight: InkStroke) {
+    guard highlight.pageIndex >= 0, highlight.pageIndex < pageCount else { return }
+    restoreTargetPageIndex = nil
+    goToPageAction?(highlight.pageIndex)
+  }
+
+  func appendHighlightToPageNote(_ highlight: InkStroke) {
+    guard let text = highlight.text else { return }
+    let existing = noteText(for: highlight.pageIndex)
+    let addition = "> \(text)"
+    let updated = existing.isEmpty ? addition : "\(existing)\n\n\(addition)"
+    showActionResult("\(highlight.pageIndex + 1)ページ目のメモへ写しました")
+    setNoteText(updated, for: highlight.pageIndex)
+  }
+
+  func copyHighlight(_ highlight: InkStroke) {
+    guard let text = highlight.text else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    showActionResult("線を引いたところをコピーしました")
+  }
+
   func navigateToStickyNote(_ note: StickyNote) {
     guard stickyNotes.contains(where: { $0.id == note.id }),
       note.pageIndex >= 0,

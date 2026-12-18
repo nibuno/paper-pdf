@@ -7,6 +7,7 @@ struct ContentView: View {
   @Environment(\.undoManager) private var undoManager
   @StateObject private var model = ReaderModel()
   @Binding var showsNotesPanel: Bool
+  @State private var notesTab = NotesTab.pageNote
 
   var body: some View {
     VStack(spacing: 0) {
@@ -291,43 +292,129 @@ struct ContentView: View {
 
   private var notesPanel: some View {
     VStack(alignment: .leading, spacing: 14) {
-      VStack(alignment: .leading, spacing: 3) {
-        Text("ページメモ")
-          .font(.headline)
-        Text("\(model.currentPageIndex + 1)ページ目")
-          .font(.caption)
-          .foregroundStyle(.secondary)
+      Picker("表示する内容", selection: $notesTab) {
+        ForEach(NotesTab.allCases) { tab in
+          Text(tab.rawValue).tag(tab)
+        }
       }
+      .pickerStyle(.segmented)
+      .labelsHidden()
 
-      TextEditor(
-        text: Binding(
-          get: { model.noteText(for: model.currentPageIndex) },
-          set: { model.setNoteText($0, for: model.currentPageIndex) }
-        )
-      )
-      .font(.body)
-      .scrollContentBackground(.hidden)
-      .padding(8)
-      .background(Color(nsColor: PaperPalette.notesEditor))
-      .clipShape(RoundedRectangle(cornerRadius: 6))
-      .overlay {
-        RoundedRectangle(cornerRadius: 6)
-          .stroke(Color(nsColor: .separatorColor))
+      switch notesTab {
+      case .pageNote:
+        pageNoteContent
+      case .highlights:
+        highlightsContent
       }
-      .frame(minHeight: 130)
-
-      Divider()
-
-      stickyNotesSection
-
-      if model.permissions.allowsCopying {
-        selectionSection
-      }
-
-      Spacer(minLength: 0)
     }
     .padding(16)
     .background(Color(nsColor: PaperPalette.notesPanel))
+  }
+
+  @ViewBuilder
+  private var pageNoteContent: some View {
+    Text("\(model.currentPageIndex + 1)ページ目")
+      .font(.headline)
+
+    TextEditor(
+      text: Binding(
+        get: { model.noteText(for: model.currentPageIndex) },
+        set: { model.setNoteText($0, for: model.currentPageIndex) }
+      )
+    )
+    .font(.body)
+    .scrollContentBackground(.hidden)
+    .padding(8)
+    .background(Color(nsColor: PaperPalette.notesEditor))
+    .clipShape(RoundedRectangle(cornerRadius: 6))
+    .overlay {
+      RoundedRectangle(cornerRadius: 6)
+        .stroke(Color(nsColor: .separatorColor))
+    }
+    .frame(minHeight: 130)
+
+    Divider()
+
+    stickyNotesSection
+
+    if model.permissions.allowsCopying {
+      selectionSection
+    }
+
+    Spacer(minLength: 0)
+  }
+
+  private var highlightsContent: some View {
+    let highlights = model.textHighlights
+    return VStack(alignment: .leading, spacing: 8) {
+      Text("\(highlights.count)件")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+
+      if highlights.isEmpty {
+        Text("蛍光ペンを「文字に沿う」にして文字を選ぶと、ここに並びます。")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+      } else {
+        ScrollView(.vertical) {
+          LazyVStack(alignment: .leading, spacing: 4) {
+            ForEach(highlights) { highlight in
+              highlightRow(highlight)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private func highlightRow(_ highlight: InkStroke) -> some View {
+    let color = highlight.color ?? .highlighterYellow
+    let isCurrentPage = highlight.pageIndex == model.currentPageIndex
+
+    return Button {
+      model.navigateToHighlight(highlight)
+    } label: {
+      HStack(alignment: .top, spacing: 8) {
+        RoundedRectangle(cornerRadius: 1.5)
+          .fill(Color(red: color.red, green: color.green, blue: color.blue))
+          .frame(width: 4)
+        VStack(alignment: .leading, spacing: 3) {
+          Text("\(highlight.pageIndex + 1)ページ")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          if let text = highlight.text {
+            Text(text)
+              .lineLimit(4)
+              .multilineTextAlignment(.leading)
+          } else {
+            Text("このPDFはコピーできないため、文字は残していません")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(8)
+      .background(
+        Color(nsColor: PaperPalette.notesEditor).opacity(isCurrentPage ? 1 : 0.45),
+        in: RoundedRectangle(cornerRadius: 6)
+      )
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .contextMenu {
+      if highlight.text != nil {
+        Button("ページメモに写す") {
+          model.appendHighlightToPageNote(highlight)
+        }
+        Button("コピー") {
+          model.copyHighlight(highlight)
+        }
+      }
+    }
+    .help("\(highlight.pageIndex + 1)ページへ移動")
   }
 
   private var selectionSection: some View {
@@ -629,4 +716,11 @@ struct ContentView: View {
       .onTapGesture { model.dismissStatusMessage() }
       .help("クリックで閉じます")
   }
+}
+
+private enum NotesTab: String, CaseIterable, Identifiable {
+  case pageNote = "ページメモ"
+  case highlights = "線を引いたところ"
+
+  var id: Self { self }
 }
