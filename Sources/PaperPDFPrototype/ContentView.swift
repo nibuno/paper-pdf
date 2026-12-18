@@ -73,7 +73,7 @@ struct ContentView: View {
 
         // A fixed slot, so switching tools does not shift the controls.
         toolColor
-          .frame(width: 112, alignment: .leading)
+          .frame(width: 250, alignment: .leading)
       }
 
       ToolbarItemGroup(placement: .primaryAction) {
@@ -124,10 +124,20 @@ struct ContentView: View {
         .labelsHidden()
         .help("鉛筆とペンの色を選びます")
     } else if model.interactionMode == .highlighter {
-      HStack(spacing: 6) {
-        ForEach(HighlighterInk.allCases) { ink in
-          highlighterSwatch(ink)
+      HStack(spacing: 10) {
+        HStack(spacing: 6) {
+          ForEach(HighlighterInk.allCases) { ink in
+            highlighterSwatch(ink)
+          }
         }
+        Picker("引き方", selection: $model.highlighterFollowsText) {
+          Text("手書き").tag(false)
+          Text("文字に沿う").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .help("手で自由に引くか、選んだ文字に沿ってまっすぐ引くかを選びます")
       }
     } else {
       Color.clear

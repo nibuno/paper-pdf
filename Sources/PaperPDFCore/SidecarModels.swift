@@ -31,6 +31,20 @@ public struct PDFPoint: Codable, Equatable, Sendable {
   }
 }
 
+public struct PDFRect: Codable, Equatable, Sendable {
+  public var x: Double
+  public var y: Double
+  public var width: Double
+  public var height: Double
+
+  public init(x: Double, y: Double, width: Double, height: Double) {
+    self.x = x
+    self.y = y
+    self.width = width
+    self.height = height
+  }
+}
+
 public struct InkStroke: Codable, Equatable, Identifiable, Sendable {
   public var id: UUID
   public var pageIndex: Int
@@ -39,6 +53,12 @@ public struct InkStroke: Codable, Equatable, Identifiable, Sendable {
   // Optional so sidecars made before drawing tools were added still decode.
   public var kind: StrokeKind?
   public var color: StrokeColor?
+  /// For a highlight laid along selected text, the box of each text line it
+  /// covers, in page coordinates. Nil for a hand-drawn stroke.
+  public var textLines: [PDFRect]?
+  /// The highlighted text. Nil for hand-drawn strokes, and for PDFs that do
+  /// not allow copying, since keeping the text would amount to a copy.
+  public var text: String?
   public var createdAt: Date
 
   public init(
@@ -48,6 +68,8 @@ public struct InkStroke: Codable, Equatable, Identifiable, Sendable {
     lineWidth: Double = 1.6,
     kind: StrokeKind = .pencil,
     color: StrokeColor = .graphite,
+    textLines: [PDFRect]? = nil,
+    text: String? = nil,
     createdAt: Date = Date()
   ) {
     self.id = id
@@ -56,7 +78,13 @@ public struct InkStroke: Codable, Equatable, Identifiable, Sendable {
     self.lineWidth = lineWidth
     self.kind = kind
     self.color = color
+    self.textLines = textLines
+    self.text = text
     self.createdAt = createdAt
+  }
+
+  public var followsText: Bool {
+    textLines?.isEmpty == false
   }
 }
 

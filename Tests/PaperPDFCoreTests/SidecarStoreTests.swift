@@ -28,6 +28,21 @@ func sidecarRoundTrip() throws {
       createdAt: fixedDate
     )
   )
+  sidecar.strokes.append(
+    InkStroke(
+      pageIndex: 2,
+      points: [],
+      lineWidth: 0,
+      kind: .highlighter,
+      color: StrokeColor(red: 1.0, green: 0.42, blue: 0.62),
+      textLines: [
+        PDFRect(x: 72, y: 500, width: 300, height: 14),
+        PDFRect(x: 72, y: 482, width: 120, height: 14),
+      ],
+      text: "型消去は実行時に型情報を残さない",
+      createdAt: fixedDate
+    )
+  )
   sidecar.stickyNotes.append(
     StickyNote(
       pageIndex: 2,
@@ -83,6 +98,8 @@ func legacyStrokeDecodes() throws {
 
   #expect(stroke.kind == nil)
   #expect(stroke.color == nil)
+  #expect(stroke.textLines == nil)
+  #expect(!stroke.followsText)
 }
 
 @Test("A moved PDF keeps the same content fingerprint")

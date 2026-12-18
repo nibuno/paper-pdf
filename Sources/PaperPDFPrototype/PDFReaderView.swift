@@ -55,6 +55,7 @@ struct PDFReaderView: NSViewRepresentable {
     view.syncPaperWear(pageVisits: model.pageVisits)
     view.interactionMode = model.interactionMode
     view.drawingColor = model.activeDrawingColor
+    view.highlighterFollowsText = model.highlighterFollowsText
     view.apply(
       readingLayout: model.readingLayout,
       preferredStickyNote: model.selectedStickyNote
@@ -318,6 +319,7 @@ private final class SpreadShadowView: NSView {
 final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   var interactionMode: InteractionMode = .reading
   var drawingColor = StrokeColor.graphite
+  var highlighterFollowsText = false
   var onStrokeFinished: ((InkStroke) -> Void)?
   var onStrokeRemovalRequested: ((UUID) -> Void)?
   var onStrokeRestoreRequested: ((InkStroke) -> Void)?
@@ -331,6 +333,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   var isApplyingRepresentableUpdate = false
   var isApplyingPreferredLayoutAnchor = false
 
+  private var isSelectingTextToHighlight = false
   private var activePage: PDFPage?
   private var activePageIndex: Int?
   private var activePoints: [CGPoint] = []
@@ -510,6 +513,13 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
 
     window?.makeFirstResponder(self)
 
+    // Select text the usual way; the highlight follows the selection on mouse-up.
+    if interactionMode == .highlighter, highlighterFollowsText {
+      isSelectingTextToHighlight = true
+      super.mouseDown(with: event)
+      return
+    }
+
     guard let page = pointedPage else { return }
 
     if interactionMode == .stickyNote {
@@ -532,6 +542,11 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   override func mouseDragged(with event: NSEvent) {
+    if isSelectingTextToHighlight {
+      super.mouseDragged(with: event)
+      return
+    }
+
     if interactionMode == .stickyNote {
       return
     }
@@ -563,6 +578,16 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   override func mouseUp(with event: NSEvent) {
+    if isSelectingTextToHighlight {
+      isSelectingTextToHighlight = false
+      super.mouseUp(with: event)
+      // PDFKit finishes the selection after mouse-up, as for plain reading.
+      DispatchQueue.main.async { [weak self] in
+        self?.highlightSelectedText()
+      }
+      return
+    }
+
     if interactionMode == .stickyNote {
       return
     }
@@ -815,7 +840,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       .filter { _, stroke in
         stroke.pageIndex == pageIndex
           && !erasedStrokeIDsDuringGesture.contains(stroke.id)
-          && stroke.points.count >= 2
+          && (stroke.points.count >= 2 || stroke.followsText)
       }
       .compactMap { index, stroke -> (Int, InkStroke, CGFloat)? in
         let distance = distance(from: point, to: stroke)
@@ -840,6 +865,16 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   private func distance(from point: CGPoint, to stroke: InkStroke) -> CGFloat {
+    if let lines = stroke.textLines, !lines.isEmpty {
+      // Zero anywhere inside a highlighted line, so a tap on it erases it.
+      return lines.map { line in
+        let rect = CGRect(line)
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return hypot(dx, dy)
+      }.min() ?? .greatestFiniteMagnitude
+    }
+
     let points = stroke.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
     var shortest = CGFloat.greatestFiniteMagnitude
     for (start, end) in zip(points, points.dropFirst()) {
@@ -861,6 +896,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   private func makeAnnotation(for stroke: InkStroke) -> PDFAnnotation? {
+    if let lines = stroke.textLines, !lines.isEmpty {
+      return makeTextHighlight(for: stroke, lines: lines.map(CGRect.init))
+    }
     guard stroke.points.count >= 2 else { return nil }
 
     let points = stroke.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
@@ -902,6 +940,62 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     annotation.contents = "PaperPDFPrototype:\(stroke.id.uuidString)"
     annotation.add(path)
     return annotation
+  }
+
+  private func makeTextHighlight(for stroke: InkStroke, lines: [CGRect]) -> PDFAnnotation {
+    let bounds = lines.dropFirst().reduce(lines[0]) { $0.union($1) }
+    let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
+    // One quadrilateral per line, relative to the annotation's origin, in the
+    // order PDFKit expects: top left, top right, bottom left, bottom right.
+    annotation.quadrilateralPoints = lines.flatMap { line in
+      [
+        CGPoint(x: line.minX, y: line.maxY),
+        CGPoint(x: line.maxX, y: line.maxY),
+        CGPoint(x: line.minX, y: line.minY),
+        CGPoint(x: line.maxX, y: line.minY),
+      ].map { NSValue(point: CGPoint(x: $0.x - bounds.minX, y: $0.y - bounds.minY)) }
+    }
+    let color = stroke.color ?? .highlighterYellow
+    annotation.color = NSColor(
+      calibratedRed: CGFloat(color.red),
+      green: CGFloat(color.green),
+      blue: CGFloat(color.blue),
+      alpha: 0.32
+    )
+    annotation.contents = "PaperPDFPrototype:\(stroke.id.uuidString)"
+    return annotation
+  }
+
+  /// Turns the current text selection into a highlight on each page it covers.
+  private func highlightSelectedText() {
+    guard let document, let selection = currentSelection else { return }
+    defer {
+      clearSelection()
+      onSelectionChanged?(nil)
+    }
+
+    let lines = selection.selectionsByLine()
+    for page in selection.pages {
+      let pageIndex = document.index(for: page)
+      let pageLines = lines.filter { $0.pages.contains(page) }
+      let rects = pageLines
+        .map { $0.bounds(for: page).insetBy(dx: -0.5, dy: -1) }
+        .filter { $0.width > 1 && $0.height > 1 }
+      guard pageIndex >= 0, !rects.isEmpty else { continue }
+
+      let text = document.allowsCopying ? TextPassage.joining(lines: pageLines.compactMap(\.string)) : nil
+      let stroke = InkStroke(
+        pageIndex: pageIndex,
+        points: [],
+        lineWidth: 0,
+        kind: .highlighter,
+        color: drawingColor,
+        textLines: rects.map(PDFRect.init),
+        text: text
+      )
+      onStrokeFinished?(stroke)
+      registerUndo(for: stroke)
+    }
   }
 
   private func registerUndo(for stroke: InkStroke) {
@@ -988,4 +1082,21 @@ private func + (lhs: CGPoint, rhs: CGPoint) -> CGPoint {
 
 private func * (lhs: CGPoint, rhs: CGFloat) -> CGPoint {
   CGPoint(x: lhs.x * rhs, y: lhs.y * rhs)
+}
+
+extension CGRect {
+  init(_ rect: PDFRect) {
+    self.init(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+  }
+}
+
+extension PDFRect {
+  init(_ rect: CGRect) {
+    self.init(
+      x: Double(rect.minX),
+      y: Double(rect.minY),
+      width: Double(rect.width),
+      height: Double(rect.height)
+    )
+  }
 }

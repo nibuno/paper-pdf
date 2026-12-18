@@ -129,6 +129,13 @@ final class ReaderModel: ObservableObject {
   }
   @Published var drawingColor = StrokeColor.graphite
   @Published var highlighterInk = HighlighterInk.yellow
+  /// Whether the highlighter lays a clean line along selected text instead
+  /// of following the pointer.
+  @Published var highlighterFollowsText = UserDefaults.standard.bool(forKey: "highlighterFollowsText") {
+    didSet {
+      UserDefaults.standard.set(highlighterFollowsText, forKey: "highlighterFollowsText")
+    }
+  }
   @Published var readingLayout: ReadingLayout {
     didSet {
       UserDefaults.standard.set(readingLayout.rawValue, forKey: "readingLayout")
