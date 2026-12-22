@@ -10,8 +10,9 @@ struct PDFReaderView: NSViewRepresentable {
     Coordinator(model: model)
   }
 
-  func makeNSView(context: Context) -> PencilPDFView {
-    let view = PencilPDFView()
+  func makeNSView(context: Context) -> PDFReaderSurface {
+    let surface = PDFReaderSurface()
+    let view = surface.pdfView
     view.autoScales = true
     view.displayMode = .singlePageContinuous
     view.displayDirection = .vertical
@@ -19,13 +20,14 @@ struct PDFReaderView: NSViewRepresentable {
     view.pageShadowsEnabled = true
     view.minScaleFactor = 0.25
     view.maxScaleFactor = 5
-    view.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 1)
+    view.backgroundColor = PaperPalette.desk
     view.pageOverlayViewProvider = view
-    context.coordinator.attach(to: view)
-    return view
+    context.coordinator.attach(to: surface)
+    return surface
   }
 
-  func updateNSView(_ view: PencilPDFView, context: Context) {
+  func updateNSView(_ surface: PDFReaderSurface, context: Context) {
+    let view = surface.pdfView
     view.isApplyingRepresentableUpdate = true
     defer {
       view.isApplyingRepresentableUpdate = false
@@ -38,7 +40,7 @@ struct PDFReaderView: NSViewRepresentable {
       view.prepareForDocumentChange()
       view.document = model.document
       view.sync(strokes: model.strokes)
-      view.sync(stickyNotes: model.stickyNotes)
+      view.sync(stickyNotes: model.stickyNotes, selectedID: model.selectedStickyNoteID)
 
       if let document = model.document,
         let page = document.page(at: restorePageIndex)
@@ -47,33 +49,35 @@ struct PDFReaderView: NSViewRepresentable {
       }
     } else {
       view.sync(strokes: model.strokes)
-      view.sync(stickyNotes: model.stickyNotes)
+      view.sync(stickyNotes: model.stickyNotes, selectedID: model.selectedStickyNoteID)
     }
 
-    view.syncPaperWear(
-      pageVisits: model.pageVisits,
-      fingerprint: model.documentFingerprint
-    )
+    view.syncPaperWear(pageVisits: model.pageVisits)
     view.interactionMode = model.interactionMode
     view.drawingColor = model.activeDrawingColor
+    view.highlighterFollowsText = model.highlighterFollowsText
     view.apply(
       readingLayout: model.readingLayout,
       preferredStickyNote: model.selectedStickyNote
     )
+    surface.readingLayout = model.readingLayout
   }
 
   @MainActor
   final class Coordinator: NSObject {
     private let model: ReaderModel
-    private weak var view: PencilPDFView?
+    private weak var surface: PDFReaderSurface?
+
+    private var view: PencilPDFView? { surface?.pdfView }
 
     init(model: ReaderModel) {
       self.model = model
       super.init()
     }
 
-    func attach(to view: PencilPDFView) {
-      self.view = view
+    func attach(to surface: PDFReaderSurface) {
+      self.surface = surface
+      let view = surface.pdfView
       view.onStrokeFinished = { [weak self] stroke in
         self?.model.addStroke(stroke)
       }
@@ -145,9 +149,20 @@ struct PDFReaderView: NSViewRepresentable {
         name: .PDFViewScaleChanged,
         object: view
       )
+      center.addObserver(
+        self,
+        selector: #selector(visiblePagesDidChange(_:)),
+        name: .PDFViewVisiblePagesChanged,
+        object: view
+      )
+    }
+
+    @objc private func visiblePagesDidChange(_ notification: Notification) {
+      surface?.invalidateSpreadShadow()
     }
 
     @objc private func pageDidChange(_ notification: Notification) {
+      surface?.invalidateSpreadShadow()
       guard let view,
         let document = view.document,
         let page = view.currentPage
@@ -177,6 +192,7 @@ struct PDFReaderView: NSViewRepresentable {
     }
 
     @objc private func scaleDidChange(_ notification: Notification) {
+      surface?.invalidateSpreadShadow()
       guard let view else { return }
       let scale = view.scaleFactor
       guard view.isApplyingRepresentableUpdate else {
@@ -200,9 +216,110 @@ struct PDFReaderView: NSViewRepresentable {
 }
 
 @MainActor
+final class PDFReaderSurface: NSView {
+  let pdfView = PencilPDFView()
+  var readingLayout: ReadingLayout = .continuous {
+    didSet {
+      if readingLayout != oldValue {
+        needsLayout = true
+      }
+    }
+  }
+
+  private let spreadShadow = SpreadShadowView()
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.backgroundColor = PaperPalette.desk.cgColor
+    addSubview(pdfView)
+    addSubview(spreadShadow)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layout() {
+    super.layout()
+    // Inset the viewport so PDFKit's fit scale reserves room on the desk
+    // without introducing a break between the pages.
+    let inset: CGFloat = readingLayout == .twoPage ? 24 : 0
+    pdfView.frame = bounds.insetBy(dx: inset, dy: inset)
+    spreadShadow.frame = bounds
+    updateSpreadShadow()
+  }
+
+  func invalidateSpreadShadow() {
+    if readingLayout == .twoPage {
+      needsLayout = true
+    }
+  }
+
+  private func updateSpreadShadow() {
+    guard readingLayout == .twoPage else {
+      spreadShadow.isHidden = true
+      return
+    }
+
+    let pageRects = pdfView.visiblePages.map { page in
+      pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
+    }
+    let viewport = pdfView.bounds.insetBy(dx: -1, dy: -1)
+    guard !pageRects.isEmpty, pageRects.allSatisfy(viewport.contains) else {
+      spreadShadow.isHidden = true
+      return
+    }
+
+    spreadShadow.show(around: pageRects.map { spreadShadow.convert($0, from: pdfView) })
+  }
+}
+
+@MainActor
+private final class SpreadShadowView: NSView {
+  private let shadowLayer = CALayer()
+  private let deskMask = CAShapeLayer()
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.addSublayer(shadowLayer)
+    layer?.mask = deskMask
+    shadowLayer.shadowColor = NSColor.black.cgColor
+    shadowLayer.shadowOpacity = 0.48
+    shadowLayer.shadowRadius = 8
+    shadowLayer.shadowOffset = CGSize(width: 0, height: -3)
+    isHidden = true
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  func show(around pages: [CGRect]) {
+    let outline = CGMutablePath()
+    outline.addRects(pages)
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    shadowLayer.frame = bounds
+    shadowLayer.shadowPath = outline
+    deskMask.frame = bounds
+    deskMask.path = CGPath(rect: bounds, transform: nil).subtracting(outline)
+    CATransaction.commit()
+    isHidden = false
+  }
+}
+
+@MainActor
 final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   var interactionMode: InteractionMode = .reading
   var drawingColor = StrokeColor.graphite
+  var highlighterFollowsText = false
   var onStrokeFinished: ((InkStroke) -> Void)?
   var onStrokeRemovalRequested: ((UUID) -> Void)?
   var onStrokeRestoreRequested: ((InkStroke) -> Void)?
@@ -216,6 +333,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   var isApplyingRepresentableUpdate = false
   var isApplyingPreferredLayoutAnchor = false
 
+  private var isSelectingTextToHighlight = false
   private var activePage: PDFPage?
   private var activePageIndex: Int?
   private var activePoints: [CGPoint] = []
@@ -223,9 +341,10 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var renderedAnnotations: [UUID: PDFAnnotation] = [:]
   private var storedStrokes: [InkStroke] = []
   private var storedStickyNotes: [StickyNote] = []
+  private var selectedStickyNoteID: UUID?
   private var storedPageVisits: [Int: Int] = [:]
-  private var documentFingerprint = ""
   private var paperOverlays: [ObjectIdentifier: PaperWearOverlayView] = [:]
+  private var paperPreviews: PaperPreviewCache?
   private var erasedStrokeIDsDuringGesture: Set<UUID> = []
   private var readingLayout: ReadingLayout = .continuous
   private var scrollDelta: CGFloat = 0
@@ -285,8 +404,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     case .twoPage: .twoUp
     }
     if newLayout == .twoPage {
-      // PDFKit's default left/right margins and page shadows create a visible
-      // gutter between the two pages. Keep only vertical breathing room.
+      // The surface provides the outer margin and shadow for the whole spread.
       displaysPageBreaks = true
       pageBreakMargins = NSEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
       pageShadowsEnabled = false
@@ -294,6 +412,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       displaysPageBreaks = true
       pageBreakMargins = NSEdgeInsets(top: 4.75, left: 4, bottom: 4.75, right: 4)
       pageShadowsEnabled = true
+    }
+    for overlay in paperOverlays.values {
+      overlay.update(gutterEdge: gutterEdge(forPageAt: overlay.pageIndex))
     }
     displayDirection = .vertical
     autoScales = true
@@ -366,6 +487,15 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     let viewPoint = convert(event.locationInWindow, from: nil)
     let pointedPage = page(for: viewPoint, nearest: false)
 
+    // Clicking a note's marker selects it, instead of placing another note.
+    if interactionMode == .reading || interactionMode == .stickyNote,
+      let pointedPage,
+      let note = stickyNote(at: viewPoint, on: pointedPage)
+    {
+      onStickyNoteSelected?(note.id)
+      return
+    }
+
     guard interactionMode.editsAnnotations,
       let document,
       !document.isLocked
@@ -382,6 +512,13 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     }
 
     window?.makeFirstResponder(self)
+
+    // Select text the usual way; the highlight follows the selection on mouse-up.
+    if interactionMode == .highlighter, highlighterFollowsText {
+      isSelectingTextToHighlight = true
+      super.mouseDown(with: event)
+      return
+    }
 
     guard let page = pointedPage else { return }
 
@@ -405,6 +542,11 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   override func mouseDragged(with event: NSEvent) {
+    if isSelectingTextToHighlight {
+      super.mouseDragged(with: event)
+      return
+    }
+
     if interactionMode == .stickyNote {
       return
     }
@@ -436,6 +578,16 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   override func mouseUp(with event: NSEvent) {
+    if isSelectingTextToHighlight {
+      isSelectingTextToHighlight = false
+      super.mouseUp(with: event)
+      // PDFKit finishes the selection after mouse-up, as for plain reading.
+      DispatchQueue.main.async { [weak self] in
+        self?.highlightSelectedText()
+      }
+      return
+    }
+
     if interactionMode == .stickyNote {
       return
     }
@@ -530,9 +682,10 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     renderedAnnotations.removeAll()
     storedStrokes = []
     storedStickyNotes = []
+    selectedStickyNoteID = nil
     storedPageVisits = [:]
-    documentFingerprint = ""
     paperOverlays.removeAll()
+    paperPreviews = nil
     erasedStrokeIDsDuringGesture.removeAll()
     transientAnnotation = nil
     activePoints = []
@@ -558,23 +711,53 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     }
   }
 
-  func sync(stickyNotes: [StickyNote]) {
+  func sync(stickyNotes: [StickyNote], selectedID: UUID?) {
+    guard storedStickyNotes != stickyNotes || selectedStickyNoteID != selectedID else { return }
     storedStickyNotes = stickyNotes
-  }
-
-  func syncPaperWear(pageVisits: [Int: Int], fingerprint: String) {
-    guard storedPageVisits != pageVisits || documentFingerprint != fingerprint else { return }
-    storedPageVisits = pageVisits
-    documentFingerprint = fingerprint
+    selectedStickyNoteID = selectedID
 
     for overlay in paperOverlays.values {
-      overlay.update(
-        visitCount: pageVisits[overlay.pageIndex, default: 0],
-        textureSeed: PaperWearOverlayView.stableSeed(
-          fingerprint: fingerprint,
-          pageIndex: overlay.pageIndex
+      overlay.update(stickyMarkers: stickyMarkers(forPageAt: overlay.pageIndex))
+    }
+  }
+
+  private func stickyMarkers(forPageAt pageIndex: Int) -> [StickyMarker] {
+    guard let page = document?.page(at: pageIndex) else { return [] }
+    let box = page.bounds(for: displayBox)
+    guard box.width > 0, box.height > 0 else { return [] }
+    return storedStickyNotes
+      .filter { $0.pageIndex == pageIndex }
+      .map { note in
+        StickyMarker(
+          location: CGPoint(
+            x: (CGFloat(note.position.x) - box.minX) / box.width,
+            y: (CGFloat(note.position.y) - box.minY) / box.height
+          ),
+          isSelected: note.id == selectedStickyNoteID
         )
-      )
+      }
+  }
+
+  /// The sticky note whose marker is under a point in this view, if any.
+  private func stickyNote(at viewPoint: CGPoint, on page: PDFPage) -> StickyNote? {
+    guard let pageIndex = document?.index(for: page) else { return nil }
+    let point = convert(viewPoint, to: page)
+    let reach = PaperWearOverlayView.stickyMarkerSize / 2 + 2
+    return storedStickyNotes
+      .filter { note in
+        note.pageIndex == pageIndex
+          && abs(CGFloat(note.position.x) - point.x) <= reach
+          && abs(CGFloat(note.position.y) - point.y) <= reach
+      }
+      .last
+  }
+
+  func syncPaperWear(pageVisits: [Int: Int]) {
+    guard storedPageVisits != pageVisits else { return }
+    storedPageVisits = pageVisits
+
+    for overlay in paperOverlays.values {
+      overlay.update(visitCount: pageVisits[overlay.pageIndex, default: 0])
     }
   }
 
@@ -583,21 +766,37 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     let pageIndex = document.index(for: page)
     guard pageIndex >= 0 else { return nil }
 
-    let identifier = ObjectIdentifier(page)
-    if let existing = paperOverlays[identifier] {
-      return existing
-    }
+    let previews = paperPreviews(for: document)
+    previews?.prefetch(around: pageIndex)
 
-    let overlay = PaperWearOverlayView(
+    let identifier = ObjectIdentifier(page)
+    let overlay = paperOverlays[identifier] ?? PaperWearOverlayView(
       pageIndex: pageIndex,
       visitCount: storedPageVisits[pageIndex, default: 0],
-      textureSeed: PaperWearOverlayView.stableSeed(
-        fingerprint: documentFingerprint,
-        pageIndex: pageIndex
-      )
+      gutterEdge: gutterEdge(forPageAt: pageIndex),
+      stickyMarkers: stickyMarkers(forPageAt: pageIndex)
     )
     paperOverlays[identifier] = overlay
+    overlay.update(preview: previews?.image(forPageAt: pageIndex))
     return overlay
+  }
+
+  private func paperPreviews(for document: PDFDocument) -> PaperPreviewCache? {
+    if let paperPreviews { return paperPreviews }
+    guard let url = document.documentURL else { return nil }
+    let previews = PaperPreviewCache(url: url, pageCount: document.pageCount)
+    previews.onRender = { [weak self] pageIndex, image in
+      guard let self else { return }
+      for overlay in self.paperOverlays.values where overlay.pageIndex == pageIndex {
+        overlay.update(preview: image)
+      }
+    }
+    paperPreviews = previews
+    return previews
+  }
+
+  private func gutterEdge(forPageAt pageIndex: Int) -> PaperEdge? {
+    readingLayout == .twoPage ? PaperWearOverlayView.gutterEdge(forPageAt: pageIndex) : nil
   }
 
   private func makeStickyNote(at point: CGPoint, on page: PDFPage) -> StickyNote {
@@ -641,7 +840,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       .filter { _, stroke in
         stroke.pageIndex == pageIndex
           && !erasedStrokeIDsDuringGesture.contains(stroke.id)
-          && stroke.points.count >= 2
+          && (stroke.points.count >= 2 || stroke.followsText)
       }
       .compactMap { index, stroke -> (Int, InkStroke, CGFloat)? in
         let distance = distance(from: point, to: stroke)
@@ -666,6 +865,16 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   private func distance(from point: CGPoint, to stroke: InkStroke) -> CGFloat {
+    if let lines = stroke.textLines, !lines.isEmpty {
+      // Zero anywhere inside a highlighted line, so a tap on it erases it.
+      return lines.map { line in
+        let rect = CGRect(line)
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return hypot(dx, dy)
+      }.min() ?? .greatestFiniteMagnitude
+    }
+
     let points = stroke.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
     var shortest = CGFloat.greatestFiniteMagnitude
     for (start, end) in zip(points, points.dropFirst()) {
@@ -687,6 +896,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   private func makeAnnotation(for stroke: InkStroke) -> PDFAnnotation? {
+    if let lines = stroke.textLines, !lines.isEmpty {
+      return makeTextHighlight(for: stroke, lines: lines.map(CGRect.init))
+    }
     guard stroke.points.count >= 2 else { return nil }
 
     let points = stroke.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
@@ -728,6 +940,62 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     annotation.contents = "PaperPDFPrototype:\(stroke.id.uuidString)"
     annotation.add(path)
     return annotation
+  }
+
+  private func makeTextHighlight(for stroke: InkStroke, lines: [CGRect]) -> PDFAnnotation {
+    let bounds = lines.dropFirst().reduce(lines[0]) { $0.union($1) }
+    let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
+    // One quadrilateral per line, relative to the annotation's origin, in the
+    // order PDFKit expects: top left, top right, bottom left, bottom right.
+    annotation.quadrilateralPoints = lines.flatMap { line in
+      [
+        CGPoint(x: line.minX, y: line.maxY),
+        CGPoint(x: line.maxX, y: line.maxY),
+        CGPoint(x: line.minX, y: line.minY),
+        CGPoint(x: line.maxX, y: line.minY),
+      ].map { NSValue(point: CGPoint(x: $0.x - bounds.minX, y: $0.y - bounds.minY)) }
+    }
+    let color = stroke.color ?? .highlighterYellow
+    annotation.color = NSColor(
+      calibratedRed: CGFloat(color.red),
+      green: CGFloat(color.green),
+      blue: CGFloat(color.blue),
+      alpha: 0.32
+    )
+    annotation.contents = "PaperPDFPrototype:\(stroke.id.uuidString)"
+    return annotation
+  }
+
+  /// Turns the current text selection into a highlight on each page it covers.
+  private func highlightSelectedText() {
+    guard let document, let selection = currentSelection else { return }
+    defer {
+      clearSelection()
+      onSelectionChanged?(nil)
+    }
+
+    let lines = selection.selectionsByLine()
+    for page in selection.pages {
+      let pageIndex = document.index(for: page)
+      let pageLines = lines.filter { $0.pages.contains(page) }
+      let rects = pageLines
+        .map { $0.bounds(for: page).insetBy(dx: -0.5, dy: -1) }
+        .filter { $0.width > 1 && $0.height > 1 }
+      guard pageIndex >= 0, !rects.isEmpty else { continue }
+
+      let text = document.allowsCopying ? TextPassage.joining(lines: pageLines.compactMap(\.string)) : nil
+      let stroke = InkStroke(
+        pageIndex: pageIndex,
+        points: [],
+        lineWidth: 0,
+        kind: .highlighter,
+        color: drawingColor,
+        textLines: rects.map(PDFRect.init),
+        text: text
+      )
+      onStrokeFinished?(stroke)
+      registerUndo(for: stroke)
+    }
   }
 
   private func registerUndo(for stroke: InkStroke) {
@@ -814,4 +1082,21 @@ private func + (lhs: CGPoint, rhs: CGPoint) -> CGPoint {
 
 private func * (lhs: CGPoint, rhs: CGFloat) -> CGPoint {
   CGPoint(x: lhs.x * rhs, y: lhs.y * rhs)
+}
+
+extension CGRect {
+  init(_ rect: PDFRect) {
+    self.init(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+  }
+}
+
+extension PDFRect {
+  init(_ rect: CGRect) {
+    self.init(
+      x: Double(rect.minX),
+      y: Double(rect.minY),
+      width: Double(rect.width),
+      height: Double(rect.height)
+    )
+  }
 }
