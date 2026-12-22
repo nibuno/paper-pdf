@@ -25,7 +25,23 @@ struct ZoomCommandContextKey: FocusedValueKey {
   typealias Value = ZoomCommandContext
 }
 
+struct NavigatorCommandContext {
+  var toggleOutline: () -> Void
+  var showSearch: () -> Void
+  var nextHit: () -> Void
+  var previousHit: () -> Void
+}
+
+struct NavigatorCommandContextKey: FocusedValueKey {
+  typealias Value = NavigatorCommandContext
+}
+
 extension FocusedValues {
+  var navigatorCommandContext: NavigatorCommandContext? {
+    get { self[NavigatorCommandContextKey.self] }
+    set { self[NavigatorCommandContextKey.self] = newValue }
+  }
+
   var openPDFAction: (() -> Void)? {
     get { self[OpenPDFActionKey.self] }
     set { self[OpenPDFActionKey.self] = newValue }
@@ -46,6 +62,7 @@ struct ReaderCommands: Commands {
   @FocusedValue(\.openPDFAction) private var openPDF
   @FocusedValue(\.recentPDFCommandContext) private var recentPDFs
   @FocusedValue(\.zoomCommandContext) private var zoom
+  @FocusedValue(\.navigatorCommandContext) private var navigator
   @Binding var showsNotesPanel: Bool
 
   var body: some Commands {
@@ -77,7 +94,33 @@ struct ReaderCommands: Commands {
       }
     }
 
+    CommandGroup(after: .textEditing) {
+      Button("PDF内を検索") {
+        navigator?.showSearch()
+      }
+      .keyboardShortcut("f", modifiers: [.command])
+      .disabled(navigator == nil)
+
+      Button("次の検索結果") {
+        navigator?.nextHit()
+      }
+      .keyboardShortcut("g", modifiers: [.command])
+      .disabled(navigator == nil)
+
+      Button("前の検索結果") {
+        navigator?.previousHit()
+      }
+      .keyboardShortcut("g", modifiers: [.command, .shift])
+      .disabled(navigator == nil)
+    }
+
     CommandGroup(after: .sidebar) {
+      Button("目次") {
+        navigator?.toggleOutline()
+      }
+      .keyboardShortcut("t", modifiers: [.command, .option])
+      .disabled(navigator == nil)
+
       Toggle("メモパネル", isOn: $showsNotesPanel)
         .keyboardShortcut("0", modifiers: [.command, .option])
 

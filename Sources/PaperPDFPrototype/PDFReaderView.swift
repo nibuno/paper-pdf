@@ -129,6 +129,14 @@ struct PDFReaderView: NSViewRepresentable {
         // fallback so the matching editor is exposed in two-page mode too.
         self.model.setCurrentPage(pageIndex)
       }
+      model.configurePassageNavigation(
+        show: { [weak self, weak view] pageIndex, range, movesFocus in
+          guard let self, let view else { return }
+          view.showPassage(range, onPageAt: pageIndex, movesFocus: movesFocus)
+          self.model.setCurrentPage(pageIndex)
+        },
+        clear: { [weak view] in view?.highlightedSelections = nil }
+      )
 
       let center = NotificationCenter.default
       center.addObserver(
@@ -379,6 +387,42 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     else { return }
     go(to: page)
     window?.makeFirstResponder(self)
+  }
+
+  /// Marks a passage and scrolls to it, leaving the reader's own text
+  /// selection alone.
+  func showPassage(_ range: NSRange, onPageAt pageIndex: Int, movesFocus: Bool) {
+    guard let page = document?.page(at: pageIndex) else { return }
+    if let passage = page.selection(for: range) {
+      passage.color = NSColor.systemOrange.withAlphaComponent(0.55)
+      highlightedSelections = [passage]
+      reveal(passage, on: page)
+    } else {
+      highlightedSelections = nil
+      go(to: page)
+    }
+    if movesFocus {
+      window?.makeFirstResponder(self)
+    }
+  }
+
+  /// Scrolls with some of the preceding text above the passage. PDFKit's own
+  /// `go(to:)` puts it at the very top and shifts the page sideways.
+  private func reveal(_ passage: PDFSelection, on page: PDFPage) {
+    let bounds = passage.bounds(for: page)
+    go(to: page)
+    let context = self.bounds.height / 4 / max(scaleFactor, minScaleFactor)
+    let top = min(bounds.maxY + context, page.bounds(for: displayBox).maxY)
+    go(
+      to: PDFDestination(
+        page: page,
+        at: CGPoint(x: kPDFDestinationUnspecifiedValue, y: top)
+      ))
+    layoutSubtreeIfNeeded()
+    // Zoomed in, the passage can still be off to one side.
+    if !self.bounds.contains(convert(bounds, from: page)) {
+      go(to: passage)
+    }
   }
 
   func apply(readingLayout newLayout: ReadingLayout, preferredStickyNote: StickyNote?) {
@@ -676,6 +720,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     // target is ReaderModel. Clear the whole document history so an action from
     // the previous PDF can never mutate the newly opened sidecar.
     undoManager?.removeAllActions()
+    highlightedSelections = nil
     for annotation in renderedAnnotations.values {
       annotation.page?.removeAnnotation(annotation)
     }

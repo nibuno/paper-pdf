@@ -8,6 +8,9 @@ struct ContentView: View {
   @StateObject private var model = ReaderModel()
   @Binding var showsNotesPanel: Bool
   @State private var notesTab = NotesTab.pageNote
+  @AppStorage("navigatorTab") private var navigatorTab: NavigatorTab?
+  @State private var lastNavigatorTab = NavigatorTab.outline
+  @State private var searchFocusRequest = 0
 
   var body: some View {
     VStack(spacing: 0) {
@@ -16,14 +19,19 @@ struct ContentView: View {
           emptyState
         } else {
           HSplitView {
+            if let navigatorTab {
+              navigatorPanel(navigatorTab)
+                .frame(minWidth: 210, idealWidth: 260, maxWidth: 420)
+            }
             // The rail stays while a PDF is open, even with no notes, so
             // adding the first note does not squeeze the pages sideways.
             HStack(spacing: 0) {
               PDFReaderView(model: model)
-                .frame(minWidth: 548)
+                // Narrower beside the navigator, so both panels fit the window.
+                .frame(minWidth: navigatorTab == nil ? 548 : 400)
               stickyNoteRail
             }
-            .frame(minWidth: 620)
+            .frame(minWidth: navigatorTab == nil ? 620 : 472)
             if showsNotesPanel {
               notesPanel
                 .frame(minWidth: 280, idealWidth: 330, maxWidth: 440)
@@ -51,6 +59,7 @@ struct ContentView: View {
     }
     .focusedSceneValue(\.recentPDFCommandContext, recentPDFCommandContext)
     .focusedSceneValue(\.zoomCommandContext, zoomCommandContext)
+    .focusedSceneValue(\.navigatorCommandContext, navigatorCommandContext)
   }
 
   private var pageLabel: String {
@@ -61,6 +70,17 @@ struct ContentView: View {
   @ToolbarContentBuilder
   private var readerToolbar: some ToolbarContent {
     if model.document != nil {
+      // One icon only: the toolbar has no room to spare at the default width.
+      ToolbarItem(placement: .navigation) {
+        Button {
+          showNavigator(navigatorTab == nil ? lastNavigatorTab : nil)
+        } label: {
+          Image(systemName: "sidebar.left")
+        }
+        .accessibilityLabel("目次と検索")
+        .help("目次と検索")
+      }
+
       ToolbarItemGroup(placement: .principal) {
         Picker("ツール", selection: $model.interactionMode) {
           ForEach(InteractionMode.allCases) { mode in
@@ -664,6 +684,59 @@ struct ContentView: View {
           blue: Double(rgb.blueComponent)
         )
       }
+    )
+  }
+
+  private func navigatorPanel(_ tab: NavigatorTab) -> some View {
+    VStack(spacing: 0) {
+      Picker("表示する内容", selection: Binding(get: { tab }, set: { showNavigator($0) })) {
+        ForEach(NavigatorTab.allCases) { tab in
+          Text(tab.label).tag(tab)
+        }
+      }
+      .pickerStyle(.segmented)
+      .labelsHidden()
+      .padding([.horizontal, .top], 12)
+      .padding(.bottom, 8)
+
+      switch tab {
+      case .outline:
+        OutlinePanel(
+          outline: model.outline,
+          currentPageIndex: model.currentPageIndex,
+          open: { model.navigateToOutlineEntry($0) }
+        )
+        // A new PDF starts from its own expansion and scroll position.
+        .id(model.documentURL)
+      case .search:
+        SearchPanel(
+          search: model.search,
+          isLocked: model.permissions.isLocked,
+          focusRequest: searchFocusRequest,
+          close: { showNavigator(nil) }
+        )
+      }
+    }
+    .background(Color(nsColor: PaperPalette.notesPanel))
+  }
+
+  private func showNavigator(_ tab: NavigatorTab?) {
+    navigatorTab = tab
+    if let tab { lastNavigatorTab = tab }
+    if tab == .search {
+      searchFocusRequest += 1
+    } else {
+      model.search.clearSelection()
+    }
+  }
+
+  private var navigatorCommandContext: NavigatorCommandContext? {
+    guard model.document != nil else { return nil }
+    return NavigatorCommandContext(
+      toggleOutline: { showNavigator(navigatorTab == .outline ? nil : .outline) },
+      showSearch: { showNavigator(.search) },
+      nextHit: { model.search.selectNext() },
+      previousHit: { model.search.selectPrevious() }
     )
   }
 
