@@ -114,6 +114,7 @@ final class ReaderModel: ObservableObject {
   @Published private(set) var pageVisits: [Int: Int] = [:]
   @Published private(set) var currentPageIndex = 0
   @Published private(set) var pageCount = 0
+  @Published private(set) var outline = DocumentOutline()
   @Published private(set) var selectedText = ""
   @Published private(set) var permissions = PDFPermissionSummary()
   @Published private(set) var recentPDFs: [ResolvedRecentPDF] = []
@@ -149,6 +150,9 @@ final class ReaderModel: ObservableObject {
     didSet { statusDismissalTask?.cancel() }
   }
 
+  /// Observed only by the search panel, so results arriving do not redraw the reader.
+  let search = DocumentSearch()
+
   private let store = SidecarStore()
   private let recentPDFStore: RecentPDFStore
   private var sidecar: DocumentSidecar?
@@ -168,6 +172,8 @@ final class ReaderModel: ObservableObject {
   private var fitToViewAction: (() -> Void)?
   private var setZoomAction: ((CGFloat) -> Void)?
   private var goToPageAction: ((Int) -> Void)?
+  private var showPassageAction: ((Int, NSRange, Bool) -> Void)?
+  private var clearPassageAction: (() -> Void)?
 
   init(recentPDFStore: RecentPDFStore = .applicationDefault()) {
     self.recentPDFStore = recentPDFStore
@@ -175,6 +181,9 @@ final class ReaderModel: ObservableObject {
       .flatMap(ReadingLayout.init(rawValue:)) ?? .continuous
     _readingLayout = Published(initialValue: layout)
     recentPDFs = recentPDFStore.resolvedEntries()
+    search.onSelectionChanged = { [weak self] hit, movesFocus in
+      self?.showSearchHit(hit, movesFocus: movesFocus)
+    }
   }
 
   deinit {
@@ -222,6 +231,8 @@ final class ReaderModel: ObservableObject {
       )
 
       documentURL = url
+      search.prepare(url: url, pageCount: loadedDocument.pageCount)
+      outline = DocumentOutline(loadedDocument)
       document = loadedDocument
       pageCount = loadedDocument.pageCount
       permissions = PDFPermissionSummary(
@@ -267,6 +278,29 @@ final class ReaderModel: ObservableObject {
 
   func configurePageNavigation(_ goToPage: @escaping (Int) -> Void) {
     goToPageAction = goToPage
+  }
+
+  func configurePassageNavigation(
+    show: @escaping (_ pageIndex: Int, _ range: NSRange, _ movesFocus: Bool) -> Void,
+    clear: @escaping () -> Void
+  ) {
+    showPassageAction = show
+    clearPassageAction = clear
+  }
+
+  func navigateToOutlineEntry(_ entry: DocumentOutline.Entry) {
+    guard let pageIndex = entry.pageIndex, pageIndex >= 0, pageIndex < pageCount else { return }
+    restoreTargetPageIndex = nil
+    goToPageAction?(pageIndex)
+  }
+
+  private func showSearchHit(_ hit: SearchHit?, movesFocus: Bool) {
+    guard let hit else {
+      clearPassageAction?()
+      return
+    }
+    restoreTargetPageIndex = nil
+    showPassageAction?(hit.pageIndex, hit.match.range, movesFocus)
   }
 
   func zoomIn() {
