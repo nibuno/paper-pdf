@@ -5,7 +5,7 @@ import Testing
 @testable import PaperPDFPrototype
 
 @MainActor
-func makeBook(pageCount: Int) throws -> URL {
+private func makeBook(pageCount: Int) throws -> URL {
   let url = FileManager.default.temporaryDirectory
     .appendingPathComponent("\(UUID().uuidString).pdf")
   var box = CGRect(x: 0, y: 0, width: 400, height: 600)
@@ -22,22 +22,25 @@ func makeBook(pageCount: Int) throws -> URL {
   return url
 }
 
-/// Layers of the visible pages that would show screen white: PDFKit's own
-/// preview, or a sheet that is not paper coloured.
+/// What would flash on the visible pages before PDFKit has drawn them: its own
+/// "preview", a "white" sheet, or a "blank" one without our preview.
 @MainActor
-private func whiteLayers(in view: NSView) -> [String] {
+private func flashes(in view: NSView) -> [String] {
   var found: [String] = []
   for subview in view.subviews {
     if subview is PaperWearOverlayView, let layers = subview.superview?.layer?.sublayers {
       for (index, layer) in layers.enumerated()
       where type(of: layer) == CALayer.self && !layer.isHidden && layer.opacity > 0 {
         if layer.contents is NSImage { found.append("preview") }
+        if layer.backgroundColor != nil, index > 0, layer.contents == nil {
+          found.append("blank")
+        }
         if let color = layer.backgroundColor, color != PaperPalette.paper {
-          found.append(index == 0 ? "sheet" : "blank")
+          found.append("white")
         }
       }
     }
-    found += whiteLayers(in: subview)
+    found += flashes(in: subview)
   }
   return found
 }
@@ -79,25 +82,34 @@ func pageTurnsStayOnPaper(layout: ReadingLayout) async throws {
 
   // Look right after Core Animation has sent each update to the screen.
   var updates = 0
-  var white: [String] = []
+  var seen: [String] = []
   let observer = CFRunLoopObserverCreateWithHandler(
     nil, CFRunLoopActivity([.beforeWaiting, .exit]).rawValue, true, 2_000_001
   ) { _, _ in
     MainActor.assumeIsolated {
       updates += 1
-      white += whiteLayers(in: view)
+      seen += flashes(in: view)
     }
   }
   CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
   defer { CFRunLoopObserverInvalidate(observer) }
 
-  // At a reading pace, then flicking through.
-  for pause in [0.4, 0.05] {
-    for index in [1, 3, 5, 7, 9, 11, 9, 7, 5, 3] {
-      view.goToPage(at: index)
-      try await wait(pause)
-    }
+  try await wait(1)
+  let spreads = [1, 3, 5, 7, 9, 11, 9, 7, 5, 3]
+
+  // At a reading pace, the text is there from the first update.
+  seen = []
+  for index in spreads {
+    view.goToPage(at: index)
+    try await wait(0.5)
   }
   #expect(updates > 0)
-  #expect(white.isEmpty)
+  #expect(seen.isEmpty)
+
+  // Flicking through, pages may be blank for a moment, but never white.
+  for index in spreads {
+    view.goToPage(at: index)
+    try await wait(0.05)
+  }
+  #expect(seen.filter { $0 != "blank" }.isEmpty)
 }
