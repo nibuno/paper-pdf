@@ -42,12 +42,18 @@ private func whiteLayers(in view: NSView) -> [String] {
   return found
 }
 
+/// The run loop cannot be run directly from an async function.
+@MainActor
+private func runLoopBriefly() {
+  RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+}
+
 /// Lets both the run loop and main actor tasks make progress.
 @MainActor
 func wait(_ seconds: TimeInterval) async throws {
   let end = Date().addingTimeInterval(seconds)
   while Date() < end {
-    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    runLoopBriefly()
     try await Task.sleep(for: .milliseconds(1))
   }
 }
