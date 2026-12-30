@@ -12,7 +12,7 @@ private let sampleLines = [
 
 /// A PDF set the way publishing tools do it: a Japanese font with a vertical
 /// (-V) or horizontal (-H) character map. A page with no lines stays blank.
-private func makePDF(pages: [(lines: [String], vertical: Bool)]) -> Data {
+func makePDF(pages: [(lines: [String], vertical: Bool)]) -> Data {
   var objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "",
