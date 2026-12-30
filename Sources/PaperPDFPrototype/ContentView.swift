@@ -59,6 +59,7 @@ struct ContentView: View {
     }
     .focusedSceneValue(\.recentPDFCommandContext, recentPDFCommandContext)
     .focusedSceneValue(\.zoomCommandContext, zoomCommandContext)
+    .focusedSceneValue(\.highlightSelectionAction, highlightSelectionAction)
     .focusedSceneValue(\.navigatorCommandContext, navigatorCommandContext)
   }
 
@@ -730,6 +731,11 @@ struct ContentView: View {
       nextHit: { model.search.selectNext() },
       previousHit: { model.search.selectPrevious() }
     )
+  }
+
+  private var highlightSelectionAction: (() -> Void)? {
+    guard model.document != nil else { return nil }
+    return { model.highlightSelection() }
   }
 
   private var zoomCommandContext: ZoomCommandContext? {

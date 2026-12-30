@@ -56,6 +56,7 @@ struct PDFReaderView: NSViewRepresentable {
     view.interactionMode = model.interactionMode
     view.drawingColor = model.activeDrawingColor
     view.highlighterFollowsText = model.highlighterFollowsText
+    view.highlighterInk = model.highlighterInk
     view.apply(
       readingLayout: model.readingLayout,
       bindsOnRight: model.bindsOnRight,
@@ -122,6 +123,10 @@ struct PDFReaderView: NSViewRepresentable {
         fitToView: { [weak view] in view?.fitToView() },
         setZoom: { [weak view] scale in view?.setZoomScale(scale) }
       )
+      model.configureSelectionHighlighting { [weak view] in
+        guard let view else { return }
+        view.highlightSelection(with: view.highlighterInk)
+      }
       model.configurePageNavigation { [weak self, weak view] pageIndex in
         guard let self, let view else { return }
         view.goToPage(at: pageIndex)
@@ -329,6 +334,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   var interactionMode: InteractionMode = .reading
   var drawingColor = StrokeColor.graphite
   var highlighterFollowsText = false
+  var highlighterInk = HighlighterInk.yellow
   var onStrokeFinished: ((InkStroke) -> Void)?
   var onStrokeRemovalRequested: ((UUID) -> Void)?
   var onStrokeRestoreRequested: ((InkStroke) -> Void)?
@@ -671,7 +677,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       super.mouseUp(with: event)
       // PDFKit finishes the selection after mouse-up, as for plain reading.
       DispatchQueue.main.async { [weak self] in
-        self?.highlightSelectedText()
+        guard let self else { return }
+        self.highlightSelectedText(color: self.drawingColor)
       }
       return
     }
@@ -1073,8 +1080,52 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     return annotation
   }
 
+  /// Highlights text that is already selected, in any mode.
+  func highlightSelection(with ink: HighlighterInk) {
+    guard let document, !document.isLocked, hasSelectedText else { return }
+    guard document.allowsCommenting else {
+      onAnnotationPermissionDenied?()
+      return
+    }
+    highlightSelectedText(color: ink.color)
+  }
+
+  private var hasSelectedText: Bool {
+    currentSelection?.string?.contains { !$0.isWhitespace } == true
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    let menu = super.menu(for: event)
+    guard let document, !document.isLocked, document.allowsCommenting, hasSelectedText else {
+      return menu
+    }
+    let colors = NSMenu()
+    for ink in HighlighterInk.allCases {
+      let item = NSMenuItem(
+        title: ink.rawValue, action: #selector(highlightFromMenu(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = ink.rawValue
+      colors.addItem(item)
+    }
+    let highlight = NSMenuItem(title: "蛍光ペンを引く", action: nil, keyEquivalent: "")
+    highlight.submenu = colors
+    let result = menu ?? NSMenu()
+    result.insertItem(highlight, at: 0)
+    if result.items.count > 1 {
+      result.insertItem(.separator(), at: 1)
+    }
+    return result
+  }
+
+  @objc private func highlightFromMenu(_ sender: NSMenuItem) {
+    guard let name = sender.representedObject as? String,
+      let ink = HighlighterInk(rawValue: name)
+    else { return }
+    highlightSelection(with: ink)
+  }
+
   /// Turns the current text selection into a highlight on each page it covers.
-  private func highlightSelectedText() {
+  private func highlightSelectedText(color: StrokeColor) {
     guard let document, let selection = currentSelection else { return }
     defer {
       clearSelection()
@@ -1095,7 +1146,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
         points: [],
         lineWidth: 0,
         kind: .highlighter,
-        color: drawingColor,
+        color: color,
         textLines: rects.map(PDFRect.init),
         text: text
       )

@@ -188,6 +188,7 @@ final class ReaderModel: ObservableObject {
     .pencil: .graphite,
     .pen: StrokeColor(red: 0.08, green: 0.28, blue: 0.72),
   ]
+  private var highlightSelectionAction: (() -> Void)?
   private var zoomInAction: (() -> Void)?
   private var zoomOutAction: (() -> Void)?
   private var fitToViewAction: (() -> Void)?
@@ -305,6 +306,19 @@ final class ReaderModel: ObservableObject {
     zoomOutAction = zoomOut
     fitToViewAction = fitToView
     setZoomAction = setZoom
+  }
+
+  func configureSelectionHighlighting(_ highlight: @escaping () -> Void) {
+    highlightSelectionAction = highlight
+  }
+
+  /// Highlights the selected text in the highlighter's current colour.
+  func highlightSelection() {
+    guard !selectedText.isEmpty else {
+      showActionResult("蛍光ペンを引く文字を選んでください")
+      return
+    }
+    highlightSelectionAction?()
   }
 
   func configurePageNavigation(_ goToPage: @escaping (Int) -> Void) {

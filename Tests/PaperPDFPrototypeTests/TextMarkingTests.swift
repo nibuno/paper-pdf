@@ -95,6 +95,36 @@ func diagonalWatermarkIsNotMarked() async throws {
 }
 
 @MainActor
+@Test("Text selected while reading becomes a highlight from the context menu")
+func readingSelectionBecomesHighlight() async throws {
+  let (view, window, page) = try await show(makePDF(content: twoColumns))
+  defer { window.close() }
+  var strokes: [InkStroke] = []
+  view.onStrokeFinished = { strokes.append($0) }
+  let event = try #require(NSEvent.mouseEvent(
+    with: .rightMouseDown, location: view.convert(CGPoint(x: 300, y: 500), from: page),
+    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+    eventNumber: 0, clickCount: 1, pressure: 1))
+
+  view.clearSelection()
+  let plainMenu = view.menu(for: event)?.item(withTitle: "蛍光ペンを引く")
+  #expect(plainMenu == nil)
+
+  #expect(view.interactionMode == .reading)
+  view.currentSelection = page.selection(for: NSRange(location: 0, length: 5))
+  let colors = try #require(view.menu(for: event)?.item(withTitle: "蛍光ペンを引く")?.submenu)
+  #expect(colors.items.count == HighlighterInk.allCases.count)
+  colors.performActionForItem(at: colors.indexOfItem(withTitle: "ピンク"))
+
+  let stroke = try #require(strokes.first)
+  #expect(strokes.count == 1)
+  #expect(stroke.kind == .highlighter)
+  #expect(stroke.color == HighlighterInk.pink.color)
+  #expect(stroke.text == String(firstColumn.prefix(5)))
+  #expect(view.currentSelection == nil)
+}
+
+@MainActor
 @Test("The start screen shows the first page with something on it")
 func coverSkipsBlankPages() throws {
   let blank = try #require(PDFDocument(data: makePDF(content: "")))
