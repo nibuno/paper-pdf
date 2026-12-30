@@ -9,6 +9,7 @@ import PaperPDFCore
 /// shading but would wash out the text if it tinted the whole sheet.
 @MainActor
 final class PaperWearOverlayView: NSView {
+  static var legacy = false
   let pageIndex: Int
 
   private var visitCount: Int
@@ -73,11 +74,12 @@ final class PaperWearOverlayView: NSView {
   func paintPageBackground() {
     guard let sublayers = superview?.layer?.sublayers else { return }
 
-    if let sheet = sublayers.first,
-      type(of: sheet) == CALayer.self,
-      let color = sheet.backgroundColor,
-      color != PaperPalette.paper
-    {
+    // Both the sheet at the bottom and the preview at the top start out as
+    // plain white layers, the preview before it has any image.
+    let sheets = sublayers.filter { sublayer in
+      type(of: sublayer) == CALayer.self && sublayer.backgroundColor != nil
+    }
+    for sheet in (Self.legacy ? Array(sheets.prefix(1)) : sheets) where sheet.backgroundColor != PaperPalette.paper {
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       sheet.backgroundColor = PaperPalette.paper

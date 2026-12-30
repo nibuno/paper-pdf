@@ -110,26 +110,3 @@ func columnHighlightStaysInColumn() throws {
     #expect(!isBlue(124, y))
   }
 }
-
-@MainActor
-@Test("Probe tilt") func probeTilt() throws {
-  let a = hex("年収と生涯賃金のリアルを扱った後"), b = hex("ます")
-  let variants: [(String, String)] = [
-    ("wrapTd", "BT /V 14 Tf 1 0 0 1 300 540 Tm <\(a)> Tj -24 -70 Td <\(b)> Tj ET"),
-    ("wrapDown", "BT /V 14 Tf 1 0 0 1 300 540 Tm <\(a)> Tj 1 0 0 1 276 470 Tm <\(b)> Tj ET"),
-    ("colonH", "BT /V 14 Tf 1 0 0 1 300 540 Tm <\(hex("第"))> Tj /H 14 Tf 1 0 0 1 293 514 Tm <\(hex("２"))> Tj /V 14 Tf 1 0 0 1 300 512 Tm <\(hex("部"))> Tj /H 14 Tf 0 -1 1 0 295 498 Tm <\(hex("："))> Tj /V 14 Tf 1 0 0 1 300 484 Tm <\(a)> Tj 1 0 0 1 276 484 Tm <\(b)> Tj ET"),
-    ("scaledTm", "BT /V 1 Tf 14 0 0 14 300 540 Tm <\(a)> Tj 14 0 0 14 276 470 Tm <\(b)> Tj ET"),
-    ("eachGlyphV", (0..<16).map { "BT /V 14 Tf 1 0 0 1 300 \(540 - $0 * 14) Tm <\(Array(stride(from: 0, to: a.count, by: 4)).map { i in String(Array(a)[i..<i + 4]) }[$0])> Tj ET" }.joined(separator: "\n") + " BT /V 14 Tf 1 0 0 1 276 470 Tm <\(b)> Tj ET"),
-    ("rotatedLatin", "BT /V 14 Tf 1 0 0 1 300 540 Tm <\(a)> Tj /H 14 Tf 0 -1 1 0 295 300 Tm <\(hex("Flash"))> Tj /V 14 Tf 1 0 0 1 276 470 Tm <\(b)> Tj ET"),
-  ]
-  for (name, content) in variants {
-    let (view, window, page) = try show(makePDF(content: content))
-    view.currentSelection = page.selection(for: page.bounds(for: .mediaBox))
-    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-    print("PROBE tilt \(name) text=\((page.string ?? "").debugDescription) replaced=\(VerticalSelection.replacements(in: view.layer!).map(\.frame))")
-    for l in VerticalSelection.selectionLayers(in: view.layer!) {
-      print("PROBE tilt \(name) \(l.frame) m11=\(l.transform.m11) m12=\(l.transform.m12) tilted=\(VerticalSelection.isTilted(l))")
-    }
-    window.close()
-  }
-}

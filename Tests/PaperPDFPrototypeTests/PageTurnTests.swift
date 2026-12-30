@@ -30,10 +30,10 @@ private func whiteLayers(in view: NSView) -> [String] {
   for subview in view.subviews {
     if subview is PaperWearOverlayView, let layers = subview.superview?.layer?.sublayers {
       for (index, layer) in layers.enumerated()
-      where type(of: layer) == CALayer.self && !layer.isHidden {
+      where type(of: layer) == CALayer.self && !layer.isHidden && layer.opacity > 0 {
         if layer.contents is NSImage { found.append("preview") }
-        if index == 0, let color = layer.backgroundColor, color != PaperPalette.paper {
-          found.append("sheet")
+        if let color = layer.backgroundColor, color != PaperPalette.paper {
+          found.append(index == 0 ? "sheet" : "blank")
         }
       }
     }
@@ -48,6 +48,8 @@ func pageTurnsStayOnPaper(layout: ReadingLayout, repairs: Bool) throws {
   let url = try makeBook(pageCount: 12)
   defer { try? FileManager.default.removeItem(at: url) }
   _ = NSApplication.shared
+  PaperWearOverlayView.legacy = !repairs
+  defer { PaperWearOverlayView.legacy = false }
   let view = PencilPDFView(frame: NSRect(x: 0, y: 0, width: 900, height: 660))
   view.pageOverlayViewProvider = view
   let window = NSWindow(
@@ -76,11 +78,20 @@ func pageTurnsStayOnPaper(layout: ReadingLayout, repairs: Bool) throws {
   CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
   defer { CFRunLoopObserverInvalidate(observer) }
 
-  for index in [1, 3, 5, 7, 9, 11, 9, 7, 5, 3] {
-    view.goToPage(at: index)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+  // At a reading pace, then flicking through.
+  for pause in [0.4, 0.05] {
+    for index in [1, 3, 5, 7, 9, 11, 9, 7, 5, 3] {
+      view.goToPage(at: index)
+      RunLoop.main.run(until: Date().addingTimeInterval(pause))
+    }
+  }
+  if let page = view.currentPage, let overlay = view.pdfView(view, overlayViewFor: page) {
+    for layer in overlay.superview?.layer?.sublayers ?? [] {
+      print("PROBE layer \(type(of: layer)) opacity=\(layer.opacity) hidden=\(layer.isHidden) bg=\(layer.backgroundColor?.components ?? []) contents=\(layer.contents.map { "\(type(of: $0))" } ?? "nil")")
+    }
   }
   print("PROBE turn \(layout) repairs=\(repairs) updates=\(updates) white=\(white.count) preview=\(white.count { $0 == "preview" }) sheet=\(white.count { $0 == "sheet" })")
+  print("PROBE turn kinds \(Dictionary(white.map { ($0, 1) }, uniquingKeysWith: +))")
   #expect(updates > 0)
   if repairs { #expect(white.isEmpty) }
 }
