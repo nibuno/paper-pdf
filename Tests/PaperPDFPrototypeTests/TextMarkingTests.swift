@@ -101,18 +101,23 @@ func readingSelectionBecomesHighlight() async throws {
   defer { window.close() }
   var strokes: [InkStroke] = []
   view.onStrokeFinished = { strokes.append($0) }
-  let event = try #require(NSEvent.mouseEvent(
-    with: .rightMouseDown, location: view.convert(CGPoint(x: 300, y: 500), from: page),
-    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
-    eventNumber: 0, clickCount: 1, pressure: 1))
+  func menu(at point: CGPoint) throws -> NSMenu? {
+    let event = try #require(NSEvent.mouseEvent(
+      with: .rightMouseDown, location: view.convert(view.convert(point, from: page), to: nil),
+      modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+      eventNumber: 0, clickCount: 1, pressure: 1))
+    return view.menu(for: event)
+  }
 
+  // On text, PDFKit selects the word under the pointer; use an empty spot.
   view.clearSelection()
-  let plainMenu = view.menu(for: event)?.item(withTitle: "蛍光ペンを引く")
-  #expect(plainMenu == nil)
+  let emptySpot = try menu(at: CGPoint(x: 60, y: 60))?.item(withTitle: "蛍光ペンを引く")
+  #expect(emptySpot == nil)
 
   #expect(view.interactionMode == .reading)
   view.currentSelection = page.selection(for: NSRange(location: 0, length: 5))
-  let colors = try #require(view.menu(for: event)?.item(withTitle: "蛍光ペンを引く")?.submenu)
+  let item = try menu(at: CGPoint(x: 300, y: 510))?.item(withTitle: "蛍光ペンを引く")
+  let colors = try #require(item?.submenu)
   #expect(colors.items.count == HighlighterInk.allCases.count)
   colors.performActionForItem(at: colors.indexOfItem(withTitle: "ピンク"))
 
