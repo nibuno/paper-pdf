@@ -58,6 +58,7 @@ struct PDFReaderView: NSViewRepresentable {
     view.highlighterFollowsText = model.highlighterFollowsText
     view.apply(
       readingLayout: model.readingLayout,
+      bindsOnRight: model.bindsOnRight,
       preferredStickyNote: model.selectedStickyNote
     )
     surface.readingLayout = model.readingLayout
@@ -181,7 +182,7 @@ struct PDFReaderView: NSViewRepresentable {
         return
       }
       // A selected sticky note has an explicit deferred synchronization below;
-      // ignore PDFKit's intermediate left-page notifications while rebuilding
+      // ignore PDFKit's intermediate page notifications while rebuilding
       // a two-page spread.
       guard !view.isApplyingPreferredLayoutAnchor else { return }
 
@@ -355,6 +356,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var paperPreviews: PaperPreviewCache?
   private var erasedStrokeIDsDuringGesture: Set<UUID> = []
   private var readingLayout: ReadingLayout = .continuous
+  private var bindsOnRight = false
   private var scrollDelta: CGFloat = 0
   private var didTurnPageDuringGesture = false
   private var lastWheelPageTurnAt: TimeInterval = 0
@@ -425,8 +427,20 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     }
   }
 
-  func apply(readingLayout newLayout: ReadingLayout, preferredStickyNote: StickyNote?) {
-    guard readingLayout != newLayout else { return }
+  func apply(
+    readingLayout newLayout: ReadingLayout,
+    bindsOnRight newBindsOnRight: Bool,
+    preferredStickyNote: StickyNote?
+  ) {
+    guard readingLayout != newLayout || bindsOnRight != newBindsOnRight else { return }
+
+    if readingLayout == newLayout, newLayout != .twoPage {
+      // One page at a time looks the same either way: only the arrow keys and
+      // the thumb marks change, so keep the zoom and scroll position.
+      bindsOnRight = newBindsOnRight
+      updateOverlayBinding()
+      return
+    }
 
     let previousVisiblePage = currentPage
     let preferredAnchor: (noteID: UUID, pageIndex: Int, page: PDFPage)? = {
@@ -441,7 +455,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     isApplyingPreferredLayoutAnchor = preferredAnchor != nil
     let anchorPage = preferredAnchor?.page ?? previousVisiblePage
     readingLayout = newLayout
+    bindsOnRight = newBindsOnRight
     displaysAsBook = newLayout == .twoPage
+    displaysRTL = newLayout == .twoPage && newBindsOnRight
     displayMode = switch newLayout {
     case .continuous: .singlePageContinuous
     case .singlePage: .singlePage
@@ -457,9 +473,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       pageBreakMargins = NSEdgeInsets(top: 4.75, left: 4, bottom: 4.75, right: 4)
       pageShadowsEnabled = true
     }
-    for overlay in paperOverlays.values {
-      overlay.update(gutterEdge: gutterEdge(forPageAt: overlay.pageIndex))
-    }
+    updateOverlayBinding()
     displayDirection = .vertical
     autoScales = true
     resetScrollGesture()
@@ -519,9 +533,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
 
     switch event.keyCode {
     case 123:  // Left Arrow
-      turnPage(forward: false)
+      turnPage(forward: bindsOnRight)
     case 124:  // Right Arrow
-      turnPage(forward: true)
+      turnPage(forward: !bindsOnRight)
     default:
       super.keyDown(with: event)
     }
@@ -818,7 +832,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     let overlay = paperOverlays[identifier] ?? PaperWearOverlayView(
       pageIndex: pageIndex,
       visitCount: storedPageVisits[pageIndex, default: 0],
-      gutterEdge: gutterEdge(forPageAt: pageIndex),
+      bindingEdge: bindingEdge(forPageAt: pageIndex),
+      showsGutter: readingLayout == .twoPage,
       stickyMarkers: stickyMarkers(forPageAt: pageIndex)
     )
     paperOverlays[identifier] = overlay
@@ -840,8 +855,17 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     return previews
   }
 
-  private func gutterEdge(forPageAt pageIndex: Int) -> PaperEdge? {
-    readingLayout == .twoPage ? PaperWearOverlayView.gutterEdge(forPageAt: pageIndex) : nil
+  private func bindingEdge(forPageAt pageIndex: Int) -> PaperEdge {
+    PaperWearOverlayView.bindingEdge(forPageAt: pageIndex, bindsOnRight: bindsOnRight)
+  }
+
+  private func updateOverlayBinding() {
+    for overlay in paperOverlays.values {
+      overlay.update(
+        bindingEdge: bindingEdge(forPageAt: overlay.pageIndex),
+        showsGutter: readingLayout == .twoPage
+      )
+    }
   }
 
   private func makeStickyNote(at point: CGPoint, on page: PDFPage) -> StickyNote {

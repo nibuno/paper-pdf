@@ -138,6 +138,8 @@ public struct DocumentSidecar: Codable, Equatable, Sendable {
   public var pageVisits: [Int: Int]
   public var lastPageIndex: Int
   public var openedCount: Int
+  /// The reader's own choice of binding side. Nil follows the PDF's setting.
+  public var bindsOnRight: Bool?
   public var updatedAt: Date
 
   public init(
@@ -150,6 +152,7 @@ public struct DocumentSidecar: Codable, Equatable, Sendable {
     pageVisits: [Int: Int] = [:],
     lastPageIndex: Int = 0,
     openedCount: Int = 0,
+    bindsOnRight: Bool? = nil,
     updatedAt: Date = Date()
   ) {
     self.version = version
@@ -161,6 +164,7 @@ public struct DocumentSidecar: Codable, Equatable, Sendable {
     self.pageVisits = pageVisits
     self.lastPageIndex = lastPageIndex
     self.openedCount = openedCount
+    self.bindsOnRight = bindsOnRight
     self.updatedAt = updatedAt
   }
 
@@ -174,6 +178,7 @@ public struct DocumentSidecar: Codable, Equatable, Sendable {
     case pageVisits
     case lastPageIndex
     case openedCount
+    case bindsOnRight
     case updatedAt
   }
 
@@ -190,6 +195,7 @@ public struct DocumentSidecar: Codable, Equatable, Sendable {
     pageVisits = try container.decode([Int: Int].self, forKey: .pageVisits)
     lastPageIndex = try container.decode(Int.self, forKey: .lastPageIndex)
     openedCount = try container.decode(Int.self, forKey: .openedCount)
+    bindsOnRight = try container.decodeIfPresent(Bool.self, forKey: .bindsOnRight)
     updatedAt = try container.decode(Date.self, forKey: .updatedAt)
   }
 }

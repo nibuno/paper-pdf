@@ -57,6 +57,7 @@ func sidecarRoundTrip() throws {
     text: "Genericsの章を再読する",
     updatedAt: fixedDate
   )
+  sidecar.bindsOnRight = true
   try store.save(sidecar, to: location)
 
   let (reloaded, _) = try store.load(for: pdfURL)
@@ -86,6 +87,7 @@ func legacySidecarWithoutStickyNotesDecodes() throws {
 
   #expect(sidecar.stickyNotes.isEmpty)
   #expect(sidecar.pageVisits[0] == 2)
+  #expect(sidecar.bindsOnRight == nil)
 }
 
 @Test("Sidecars from the pencil-only version still decode")

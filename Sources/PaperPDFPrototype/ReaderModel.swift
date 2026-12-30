@@ -94,6 +94,23 @@ enum ReadingLayout: String, CaseIterable, Identifiable {
   }
 }
 
+extension PDFDocument {
+  /// The reading direction the PDF itself declares. Many vertically set books
+  /// leave it out, so the reader can also choose the binding side.
+  var readsRightToLeft: Bool {
+    guard let catalog = documentRef?.catalog else { return false }
+    var preferences: CGPDFDictionaryRef?
+    guard CGPDFDictionaryGetDictionary(catalog, "ViewerPreferences", &preferences),
+      let preferences
+    else { return false }
+    var direction: UnsafePointer<CChar>?
+    guard CGPDFDictionaryGetName(preferences, "Direction", &direction),
+      let direction
+    else { return false }
+    return String(cString: direction) == "R2L"
+  }
+}
+
 struct PDFPermissionSummary {
   var isEncrypted = false
   var isLocked = false
@@ -145,6 +162,9 @@ final class ReaderModel: ObservableObject {
       }
     }
   }
+  /// Whether the open book is bound on the right, as vertically set Japanese
+  /// books are, so its pages run from right to left.
+  @Published private(set) var bindsOnRight = false
   @Published private(set) var zoomScaleFactor: CGFloat = 1
   @Published private(set) var statusMessage: String? {
     didSet { statusDismissalTask?.cancel() }
@@ -230,6 +250,7 @@ final class ReaderModel: ObservableObject {
         max(loadedDocument.pageCount - 1, 0)
       )
 
+      bindsOnRight = loadedSidecar.bindsOnRight ?? loadedDocument.readsRightToLeft
       documentURL = url
       search.prepare(url: url, pageCount: loadedDocument.pageCount)
       outline = DocumentOutline(loadedDocument)
@@ -413,6 +434,13 @@ final class ReaderModel: ObservableObject {
     }
     sidecar?.pageVisits = pageVisits
     sidecar?.updatedAt = Date()
+    saveSidecar()
+  }
+
+  func setBindsOnRight(_ newValue: Bool) {
+    guard bindsOnRight != newValue else { return }
+    bindsOnRight = newValue
+    sidecar?.bindsOnRight = newValue
     saveSidecar()
   }
 
