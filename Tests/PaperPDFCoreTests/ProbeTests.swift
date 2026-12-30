@@ -79,3 +79,71 @@ private func mixedPDF() -> Data {
     page.removeAnnotation(a)
   }
 }
+
+@MainActor private final class LoggingPDFView: PDFView {
+  var hides = false
+  var setCount = 0
+  override var currentSelection: PDFSelection? {
+    get { super.currentSelection }
+    set { setCount += 1; if hides { newValue?.color = .clear }; super.currentSelection = newValue }
+  }
+  override func setCurrentSelection(_ s: PDFSelection?, animate: Bool) {
+    setCount += 100; if hides { s?.color = .clear }; super.setCurrentSelection(s, animate: animate)
+  }
+}
+
+@MainActor private func tree(_ name: String, _ l: CALayer, _ depth: Int) {
+  let path = (l as? CAShapeLayer)?.path.map { "\($0.boundingBox)" } ?? ""
+  print("PROBE \(name) \(String(repeating: "  ", count: depth))\(type(of: l)) \(l.frame) hidden=\(l.isHidden) mask=\(l.masksToBounds) bg=\(l.backgroundColor.map { "\($0.components ?? [])" } ?? "-") filter=\(l.compositingFilter.map { "\($0)" } ?? "-") \(path)")
+  for s in l.sublayers ?? [] { tree(name, s, depth + 1) }
+}
+
+@MainActor @Test("Probe view") func probeView() throws {
+  setvbuf(stdout, nil, _IONBF, 0)
+  let watchdog = Thread { Thread.sleep(forTimeInterval: 40); print("PROBE watchdog"); exit(3) }
+  watchdog.start()
+  defer { watchdog.cancel() }
+  _ = NSApplication.shared
+  for hides in [false, true] {
+    let name = hides ? "view-hidden" : "view-plain"
+    let view = LoggingPDFView(frame: NSRect(x: 0, y: 0, width: 800, height: 660))
+    view.hides = hides
+    let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = view
+    view.displayMode = .singlePage
+    view.document = PDFDocument(data: mixedPDF())
+    view.scaleFactor = 1
+    window.makeKeyAndOrderFront(nil)
+    RunLoop.main.run(until: Date().addingTimeInterval(1))
+    let page = try #require(view.document?.page(at: 0))
+    var notes = 0
+    let token = NotificationCenter.default.addObserver(forName: .PDFViewSelectionChanged, object: view, queue: nil) { _ in MainActor.assumeIsolated { notes += 1 } }
+    func event(_ t: NSEvent.EventType, _ p: CGPoint) -> NSEvent {
+      NSEvent.mouseEvent(with: t, location: view.convert(view.convert(p, from: page), to: nil), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+    let end = CGPoint(x: 260, y: 300)
+    NSApp.postEvent(event(.leftMouseDragged, CGPoint(x: 280, y: 400)), atStart: false)
+    NSApp.postEvent(event(.leftMouseDragged, end), atStart: false)
+    NSApp.postEvent(event(.leftMouseUp, end), atStart: false)
+    view.mouseDown(with: event(.leftMouseDown, CGPoint(x: 300, y: 521)))
+    print("PROBE \(name) afterDown sets=\(view.setCount) notes=\(notes)")
+    view.mouseDragged(with: event(.leftMouseDragged, CGPoint(x: 280, y: 400)))
+    print("PROBE \(name) afterDrag1 sets=\(view.setCount) notes=\(notes) sel=\((view.currentSelection?.string ?? "nil").debugDescription)")
+    view.mouseDragged(with: event(.leftMouseDragged, end))
+    print("PROBE \(name) afterDrag2 sets=\(view.setCount) notes=\(notes) color=\(String(describing: view.currentSelection?.color)) same=\(view.currentSelection === view.currentSelection)")
+    view.mouseUp(with: event(.leftMouseUp, end))
+    if view.currentSelection == nil {
+      view.currentSelection = page.selection(from: CGPoint(x: 300, y: 521), to: end)
+      print("PROBE \(name) set directly")
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(1))
+    print("PROBE \(name) afterUp sets=\(view.setCount) notes=\(notes) color=\(String(describing: view.currentSelection?.color))")
+    if let layer = view.layer { tree(name, layer, 0) }
+    let rep = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+    view.cacheDisplay(in: view.bounds, to: rep)
+    if let png = rep.representation(using: .png, properties: [:]) { print("PROBEIMG \(name) \(png.base64EncodedString())") }
+    NotificationCenter.default.removeObserver(token)
+    window.close()
+  }
+}
