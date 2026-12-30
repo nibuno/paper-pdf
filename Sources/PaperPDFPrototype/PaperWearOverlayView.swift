@@ -9,7 +9,6 @@ import PaperPDFCore
 /// shading but would wash out the text if it tinted the whole sheet.
 @MainActor
 final class PaperWearOverlayView: NSView {
-  static var legacy = false
   let pageIndex: Int
 
   private var visitCount: Int
@@ -18,7 +17,6 @@ final class PaperWearOverlayView: NSView {
   private var showsGutter: Bool
   private var stickyMarkers: [StickyMarker]
   private var preview: CGImage?
-  private weak var previewLayer: CALayer?
 
   init(
     pageIndex: Int,
@@ -62,50 +60,37 @@ final class PaperWearOverlayView: NSView {
     paintPageBackground()
   }
 
-  /// Until PDFKit has drawn a page, it shows a white sheet and a white
-  /// low-resolution preview, which flash when turning pages. Paint the sheet
-  /// as paper, and swap the preview for one on paper, or hide it until that
-  /// is ready. If PDFKit's private layer layout changes, this does nothing
-  /// and the flash returns.
+  /// Until PDFKit has drawn a page, two plain layers behind the drawing show
+  /// through: a white sheet, and in front of it a white low-resolution preview
+  /// that starts out blank. Both flash when turning pages. Paint them as paper
+  /// and show our own preview on paper as soon as it is ready; PDFKit's is
+  /// hidden until then. If PDFKit's private layer layout changes, this does
+  /// nothing and the flash returns.
   ///
   /// PDFKit adds the preview at its own pace, so `PencilPDFView` also calls
   /// this just before each screen update. It must change nothing when there is
   /// nothing to fix, or it would trigger another update.
   func paintPageBackground() {
-    guard let sublayers = superview?.layer?.sublayers else { return }
-
-    // Both the sheet at the bottom and the preview at the top start out as
-    // plain white layers, the preview before it has any image.
-    let sheets = sublayers.filter { sublayer in
+    let sheets = (superview?.layer?.sublayers ?? []).filter { sublayer in
       type(of: sublayer) == CALayer.self && sublayer.backgroundColor != nil
     }
-    for sheet in (Self.legacy ? Array(sheets.prefix(1)) : sheets) where sheet.backgroundColor != PaperPalette.paper {
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      sheet.backgroundColor = PaperPalette.paper
-      CATransaction.commit()
-    }
-
-    // PDFKit may put its own preview back, for example after zooming.
-    if previewLayer == nil || previewLayer?.contents is NSImage {
-      previewLayer = sublayers.first { sublayer in
-        type(of: sublayer) == CALayer.self && sublayer.contents is NSImage
-      }
-    }
-    guard let previewLayer else { return }
-    let showsPDFKitPreview = previewLayer.contents is NSImage
-    guard preview == nil ? showsPDFKitPreview && !previewLayer.isHidden : showsPDFKitPreview
-    else { return }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    if let preview {
+    defer { CATransaction.commit() }
+
+    for sheet in sheets where sheet.backgroundColor != PaperPalette.paper {
+      sheet.backgroundColor = PaperPalette.paper
+    }
+
+    guard let previewLayer = sheets.dropFirst().first else { return }
+    // PDFKit may put its own preview back, for example after zooming.
+    let showsPDFKitPreview = previewLayer.contents is NSImage
+    if let preview, showsPDFKitPreview || previewLayer.contents == nil {
       previewLayer.contents = preview
-      previewLayer.backgroundColor = PaperPalette.paper
       previewLayer.isHidden = false
-    } else {
+    } else if preview == nil, showsPDFKitPreview, !previewLayer.isHidden {
       previewLayer.isHidden = true
     }
-    CATransaction.commit()
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? {

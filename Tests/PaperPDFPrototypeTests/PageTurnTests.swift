@@ -42,14 +42,22 @@ private func whiteLayers(in view: NSView) -> [String] {
   return found
 }
 
+/// Lets both the run loop and main actor tasks make progress.
 @MainActor
-@Test("Turning pages never puts a white sheet on screen", arguments: [ReadingLayout.singlePage, .twoPage], [true, false])
-func pageTurnsStayOnPaper(layout: ReadingLayout, repairs: Bool) throws {
+func wait(_ seconds: TimeInterval) async throws {
+  let end = Date().addingTimeInterval(seconds)
+  while Date() < end {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    try await Task.sleep(for: .milliseconds(1))
+  }
+}
+
+@MainActor
+@Test("Turning pages never puts a white sheet on screen", arguments: [ReadingLayout.singlePage, .twoPage])
+func pageTurnsStayOnPaper(layout: ReadingLayout) async throws {
   let url = try makeBook(pageCount: 12)
   defer { try? FileManager.default.removeItem(at: url) }
   _ = NSApplication.shared
-  PaperWearOverlayView.legacy = !repairs
-  defer { PaperWearOverlayView.legacy = false }
   let view = PencilPDFView(frame: NSRect(x: 0, y: 0, width: 900, height: 660))
   view.pageOverlayViewProvider = view
   let window = NSWindow(
@@ -62,7 +70,6 @@ func pageTurnsStayOnPaper(layout: ReadingLayout, repairs: Bool) throws {
   view.document = document
   view.apply(readingLayout: layout, bindsOnRight: true, preferredStickyNote: nil)
   window.makeKeyAndOrderFront(nil)
-  if !repairs, let observer = view.screenUpdateObserver { CFRunLoopObserverInvalidate(observer) }
 
   // Look right after Core Animation has sent each update to the screen.
   var updates = 0
@@ -82,16 +89,9 @@ func pageTurnsStayOnPaper(layout: ReadingLayout, repairs: Bool) throws {
   for pause in [0.4, 0.05] {
     for index in [1, 3, 5, 7, 9, 11, 9, 7, 5, 3] {
       view.goToPage(at: index)
-      RunLoop.main.run(until: Date().addingTimeInterval(pause))
+      try await wait(pause)
     }
   }
-  if let page = view.currentPage, let overlay = view.pdfView(view, overlayViewFor: page) {
-    for layer in overlay.superview?.layer?.sublayers ?? [] {
-      print("PROBE layer \(type(of: layer)) opacity=\(layer.opacity) hidden=\(layer.isHidden) bg=\(layer.backgroundColor?.components ?? []) contents=\(layer.contents.map { "\(type(of: $0))" } ?? "nil")")
-    }
-  }
-  print("PROBE turn \(layout) repairs=\(repairs) updates=\(updates) white=\(white.count) preview=\(white.count { $0 == "preview" }) sheet=\(white.count { $0 == "sheet" })")
-  print("PROBE turn kinds \(Dictionary(white.map { ($0, 1) }, uniquingKeysWith: +))")
   #expect(updates > 0)
-  if repairs { #expect(white.isEmpty) }
+  #expect(white.isEmpty)
 }

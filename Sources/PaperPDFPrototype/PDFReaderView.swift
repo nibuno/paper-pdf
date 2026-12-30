@@ -360,7 +360,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var scrollDelta: CGFloat = 0
   private var didTurnPageDuringGesture = false
   private var lastWheelPageTurnAt: TimeInterval = 0
-  private(set) var screenUpdateObserver: CFRunLoopObserver?
+  private var screenUpdateObserver: CFRunLoopObserver?
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()

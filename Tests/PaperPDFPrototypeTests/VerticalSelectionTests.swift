@@ -43,7 +43,7 @@ private let twoColumns = """
   """
 
 @MainActor
-private func show(_ data: Data) throws -> (view: PencilPDFView, window: NSWindow, page: PDFPage) {
+private func show(_ data: Data) async throws -> (view: PencilPDFView, window: NSWindow, page: PDFPage) {
   _ = NSApplication.shared
   let view = PencilPDFView(frame: NSRect(x: 0, y: 0, width: 800, height: 660))
   view.pageOverlayViewProvider = view
@@ -55,17 +55,17 @@ private func show(_ data: Data) throws -> (view: PencilPDFView, window: NSWindow
   view.document = document
   view.apply(readingLayout: .singlePage, bindsOnRight: true, preferredStickyNote: nil)
   window.makeKeyAndOrderFront(nil)
-  RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+  try await wait(0.5)
   return (view, window, try #require(document.page(at: 0)))
 }
 
 @MainActor
 @Test("A diagonal selection band is replaced by the selected columns")
-func tiltedSelectionIsRepaired() throws {
-  let (view, window, page) = try show(makePDF(content: twoColumns))
+func tiltedSelectionIsRepaired() async throws {
+  let (view, window, page) = try await show(makePDF(content: twoColumns))
   defer { window.close() }
   view.currentSelection = page.selection(for: page.bounds(for: .mediaBox))
-  RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+  try await wait(0.3)
 
   let layer = try #require(view.layer)
   let lines = VerticalSelection.selectionLayers(in: layer)
@@ -74,7 +74,7 @@ func tiltedSelectionIsRepaired() throws {
 
   // What PDFKit does in the books this happens in.
   lines.first?.transform = CATransform3DMakeRotation(0.6, 0, 0, 1)
-  RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+  try await wait(0.3)
   let visibleLines = VerticalSelection.selectionLayers(in: layer).filter { !$0.isHidden }
   #expect(visibleLines.isEmpty)
   let columns = VerticalSelection.replacements(in: layer)
@@ -83,7 +83,7 @@ func tiltedSelectionIsRepaired() throws {
   #expect(shortColumns.isEmpty)
 
   view.clearSelection()
-  RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+  try await wait(0.3)
   #expect(VerticalSelection.replacements(in: layer).isEmpty)
 }
 
