@@ -58,6 +58,7 @@ struct PDFReaderView: NSViewRepresentable {
     view.highlighterFollowsText = model.highlighterFollowsText
     view.apply(
       readingLayout: model.readingLayout,
+      bindsOnRight: model.bindsOnRight,
       preferredStickyNote: model.selectedStickyNote
     )
     surface.readingLayout = model.readingLayout
@@ -181,7 +182,7 @@ struct PDFReaderView: NSViewRepresentable {
         return
       }
       // A selected sticky note has an explicit deferred synchronization below;
-      // ignore PDFKit's intermediate left-page notifications while rebuilding
+      // ignore PDFKit's intermediate page notifications while rebuilding
       // a two-page spread.
       guard !view.isApplyingPreferredLayoutAnchor else { return }
 
@@ -355,9 +356,40 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var paperPreviews: PaperPreviewCache?
   private var erasedStrokeIDsDuringGesture: Set<UUID> = []
   private var readingLayout: ReadingLayout = .continuous
+  private var bindsOnRight = false
   private var scrollDelta: CGFloat = 0
   private var didTurnPageDuringGesture = false
   private var lastWheelPageTurnAt: TimeInterval = 0
+  private var screenUpdateObserver: CFRunLoopObserver?
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if let screenUpdateObserver {
+      CFRunLoopObserverInvalidate(screenUpdateObserver)
+      self.screenUpdateObserver = nil
+    }
+    guard window != nil else { return }
+    // Core Animation sends layer changes to the screen from a run loop
+    // observer of order 2,000,000. Running right before it catches the white
+    // sheets PDFKit has added since, before they are ever seen.
+    let observer = CFRunLoopObserverCreateWithHandler(
+      nil, CFRunLoopActivity([.beforeWaiting, .exit]).rawValue, true, 1_999_999
+    ) { [weak self] _, _ in
+      MainActor.assumeIsolated {
+        self?.repairVisiblePages()
+      }
+    }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    screenUpdateObserver = observer
+  }
+
+  private func repairVisiblePages() {
+    for overlay in paperOverlays.values {
+      guard let pageLayer = overlay.superview?.layer else { continue }
+      overlay.paintPageBackground()
+      TiltedText.hideSelection(in: pageLayer)
+    }
+  }
 
   func zoomInStep() {
     autoScales = false
@@ -425,8 +457,20 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     }
   }
 
-  func apply(readingLayout newLayout: ReadingLayout, preferredStickyNote: StickyNote?) {
-    guard readingLayout != newLayout else { return }
+  func apply(
+    readingLayout newLayout: ReadingLayout,
+    bindsOnRight newBindsOnRight: Bool,
+    preferredStickyNote: StickyNote?
+  ) {
+    guard readingLayout != newLayout || bindsOnRight != newBindsOnRight else { return }
+
+    if readingLayout == newLayout, newLayout != .twoPage {
+      // One page at a time looks the same either way: only the arrow keys and
+      // the thumb marks change, so keep the zoom and scroll position.
+      bindsOnRight = newBindsOnRight
+      updateOverlayBinding()
+      return
+    }
 
     let previousVisiblePage = currentPage
     let preferredAnchor: (noteID: UUID, pageIndex: Int, page: PDFPage)? = {
@@ -441,7 +485,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     isApplyingPreferredLayoutAnchor = preferredAnchor != nil
     let anchorPage = preferredAnchor?.page ?? previousVisiblePage
     readingLayout = newLayout
+    bindsOnRight = newBindsOnRight
     displaysAsBook = newLayout == .twoPage
+    displaysRTL = newLayout == .twoPage && newBindsOnRight
     displayMode = switch newLayout {
     case .continuous: .singlePageContinuous
     case .singlePage: .singlePage
@@ -457,9 +503,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       pageBreakMargins = NSEdgeInsets(top: 4.75, left: 4, bottom: 4.75, right: 4)
       pageShadowsEnabled = true
     }
-    for overlay in paperOverlays.values {
-      overlay.update(gutterEdge: gutterEdge(forPageAt: overlay.pageIndex))
-    }
+    updateOverlayBinding()
     displayDirection = .vertical
     autoScales = true
     resetScrollGesture()
@@ -519,9 +563,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
 
     switch event.keyCode {
     case 123:  // Left Arrow
-      turnPage(forward: false)
+      turnPage(forward: bindsOnRight)
     case 124:  // Right Arrow
-      turnPage(forward: true)
+      turnPage(forward: !bindsOnRight)
     default:
       super.keyDown(with: event)
     }
@@ -818,7 +862,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     let overlay = paperOverlays[identifier] ?? PaperWearOverlayView(
       pageIndex: pageIndex,
       visitCount: storedPageVisits[pageIndex, default: 0],
-      gutterEdge: gutterEdge(forPageAt: pageIndex),
+      bindingEdge: bindingEdge(forPageAt: pageIndex),
+      showsGutter: readingLayout == .twoPage,
       stickyMarkers: stickyMarkers(forPageAt: pageIndex)
     )
     paperOverlays[identifier] = overlay
@@ -840,8 +885,17 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     return previews
   }
 
-  private func gutterEdge(forPageAt pageIndex: Int) -> PaperEdge? {
-    readingLayout == .twoPage ? PaperWearOverlayView.gutterEdge(forPageAt: pageIndex) : nil
+  private func bindingEdge(forPageAt pageIndex: Int) -> PaperEdge {
+    PaperWearOverlayView.bindingEdge(forPageAt: pageIndex, bindsOnRight: bindsOnRight)
+  }
+
+  private func updateOverlayBinding() {
+    for overlay in paperOverlays.values {
+      overlay.update(
+        bindingEdge: bindingEdge(forPageAt: overlay.pageIndex),
+        showsGutter: readingLayout == .twoPage
+      )
+    }
   }
 
   private func makeStickyNote(at point: CGPoint, on page: PDFPage) -> StickyNote {
@@ -940,7 +994,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     return shortest
   }
 
-  private func makeAnnotation(for stroke: InkStroke) -> PDFAnnotation? {
+  func makeAnnotation(for stroke: InkStroke) -> PDFAnnotation? {
     if let lines = stroke.textLines, !lines.isEmpty {
       return makeTextHighlight(for: stroke, lines: lines.map(CGRect.init))
     }
@@ -989,7 +1043,15 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
 
   private func makeTextHighlight(for stroke: InkStroke, lines: [CGRect]) -> PDFAnnotation {
     let bounds = lines.dropFirst().reduce(lines[0]) { $0.union($1) }
-    let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
+    let annotation: PDFAnnotation
+    if lines.contains(where: { $0.height > $0.width * 1.5 }) {
+      let columns = ColumnHighlightAnnotation(
+        bounds: bounds, forType: .highlight, withProperties: nil)
+      columns.columns = lines
+      annotation = columns
+    } else {
+      annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
+    }
     // One quadrilateral per line, relative to the annotation's origin, in the
     // order PDFKit expects: top left, top right, bottom left, bottom right.
     annotation.quadrilateralPoints = lines.flatMap { line in
@@ -1019,10 +1081,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       onSelectionChanged?(nil)
     }
 
-    let lines = selection.selectionsByLine()
     for page in selection.pages {
       let pageIndex = document.index(for: page)
-      let pageLines = lines.filter { $0.pages.contains(page) }
+      let pageLines = TiltedText.uprightLines(of: selection, on: page)
       let rects = pageLines
         .map { $0.bounds(for: page).insetBy(dx: -0.5, dy: -1) }
         .filter { $0.width > 1 && $0.height > 1 }
