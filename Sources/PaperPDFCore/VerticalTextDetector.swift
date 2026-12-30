@@ -1,15 +1,15 @@
 import Foundation
 import PDFKit
 
-/// Tells whether a book is set vertically, from the direction its Japanese
-/// characters run on the page.
+/// Tells whether a book is set vertically, from how its Japanese
+/// characters are spaced on the page.
 public enum VerticalTextDetector {
   /// Body pages looked at. Enough to outvote the odd figure or table.
   static let sampledPages = 10
   /// Characters measured per page, to keep long pages quick.
   static let measuredCharacters = 400
-  /// Steps between characters a page needs before it gets a vote.
-  static let minimumSteps = 20
+  /// Characters with a clear neighbour a page needs before it gets a vote.
+  static let minimumVotes = 20
 
   /// Whether most sampled body pages run vertically. Nil if the PDF could not
   /// be read; false if it has no text to judge by, such as a scanned book.
@@ -27,7 +27,7 @@ public enum VerticalTextDetector {
       if Task.isCancelled { return nil }
       autoreleasepool {
         guard let page = document.page(at: index),
-          let vote = isVertical(characters: characters(on: page))
+          let vote = isVertical(characterBoxes: japaneseCharacterBoxes(on: page))
         else { return }
         votes.append(vote)
       }
@@ -44,44 +44,57 @@ public enum VerticalTextDetector {
   }
 
   /// One page's vote, or nil when it has too little Japanese text.
-  /// Bounds are in page coordinates, which grow upward.
-  static func isVertical(characters: [(character: UInt16, bounds: CGRect)]) -> Bool? {
+  ///
+  /// Characters sit closer together along a line than the lines do to each
+  /// other, so each character's nearest neighbour is below it in vertical text
+  /// and to its right in horizontal text. The order of the characters is not
+  /// used: PDFKit reads some vertical pages across the columns.
+  /// Boxes are in page coordinates, which grow upward.
+  static func isVertical(characterBoxes boxes: [CGRect]) -> Bool? {
     var down = 0
     var across = 0
-    for (previous, next) in zip(characters, characters.dropFirst()) {
-      guard isJapanese(previous.character), isJapanese(next.character) else { continue }
-      let size = max(
-        previous.bounds.width, previous.bounds.height, next.bounds.width, next.bounds.height)
+    for box in boxes {
+      let size = max(box.width, box.height)
       guard size > 0 else { continue }
-      let right = (next.bounds.midX - previous.bounds.midX) / size
-      let below = (previous.bounds.midY - next.bounds.midY) / size
-      // Neighbours only: a jump to another line counts for neither direction.
-      if abs(right) < 0.5, below > 0.5, below < 2.5 {
+      var nearestBelow = CGFloat.infinity
+      var nearestRight = CGFloat.infinity
+      for other in boxes {
+        let right = (other.midX - box.midX) / size
+        let below = (box.midY - other.midY) / size
+        if abs(right) < 0.5, below > 0.5 {
+          nearestBelow = min(nearestBelow, below)
+        } else if abs(below) < 0.5, right > 0.5 {
+          nearestRight = min(nearestRight, right)
+        }
+      }
+      // Farther than this is another block, not a neighbour. An even grid
+      // tells nothing either way.
+      guard min(nearestBelow, nearestRight) < 2.5,
+        abs(nearestBelow - nearestRight) > 0.1
+      else { continue }
+      if nearestBelow < nearestRight {
         down += 1
-      } else if abs(below) < 0.5, right > 0.5, right < 2.5 {
+      } else {
         across += 1
       }
     }
-    guard down + across >= minimumSteps else { return nil }
+    guard down + across >= minimumVotes else { return nil }
     return down > across
   }
 
-  private static func characters(on page: PDFPage) -> [(character: UInt16, bounds: CGRect)] {
+  private static func japaneseCharacterBoxes(on page: PDFPage) -> [CGRect] {
     let text = (page.string ?? "") as NSString
-    let count = min(text.length, page.numberOfCharacters)
-    var characters: [(character: UInt16, bounds: CGRect)] = []
-    for index in 0..<count {
-      let character = text.character(at: index)
-      // PDFKit may put spaces or line breaks between vertical characters.
-      if let scalar = Unicode.Scalar(character),
-        CharacterSet.whitespacesAndNewlines.contains(scalar)
-      {
+    var boxes: [CGRect] = []
+    for index in 0..<text.length where isJapanese(text.character(at: index)) {
+      // Not `characterBounds(at:)`, which ignores the rotation PDFKit applies
+      // to vertical fonts and reports a horizontal line off the page.
+      guard let selection = page.selection(for: NSRange(location: index, length: 1)) else {
         continue
       }
-      characters.append((character, page.characterBounds(at: index)))
-      if characters.count == measuredCharacters { break }
+      boxes.append(selection.bounds(for: page))
+      if boxes.count == measuredCharacters { break }
     }
-    return characters
+    return boxes
   }
 
   /// Hiragana, katakana and common kanji.

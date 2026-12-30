@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 import PDFKit
 import Testing
@@ -12,7 +13,7 @@ private let sampleLines = [
 
 /// A PDF set the way publishing tools do it: a Japanese font with a vertical
 /// (-V) or horizontal (-H) character map. A page with no lines stays blank.
-func makePDF(pages: [(lines: [String], vertical: Bool)]) -> Data {
+private func makePDF(pages: [(lines: [String], vertical: Bool)]) -> Data {
   var objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "",
@@ -72,6 +73,36 @@ func detectsVerticalPDF() throws {
   #expect(try detect(pages: [(sampleLines, true), (sampleLines, true)]) == true)
 }
 
+/// macOS places each vertical character on its own, and PDFKit then reads the
+/// page across the columns.
+@Test("Vertical text drawn by macOS is recognised, on a full-length book")
+func detectsVerticalPDFFromCoreText() throws {
+  let url = FileManager.default.temporaryDirectory
+    .appendingPathComponent("\(UUID().uuidString).pdf")
+  defer { try? FileManager.default.removeItem(at: url) }
+  var box = CGRect(x: 0, y: 0, width: 400, height: 600)
+  let context = try #require(CGContext(url as CFURL, mediaBox: &box, nil))
+  let text = NSAttributedString(
+    string: String(repeating: sampleLines.joined(), count: 12),
+    attributes: [
+      kCTFontAttributeName as NSAttributedString.Key:
+        CTFontCreateWithName("HiraMinProN-W3" as CFString, 14, nil),
+      kCTVerticalFormsAttributeName as NSAttributedString.Key: true,
+    ])
+  let frame = CTFramesetterCreateFrame(
+    CTFramesetterCreateWithAttributedString(text),
+    CFRange(),
+    CGPath(rect: box.insetBy(dx: 50, dy: 50), transform: nil),
+    [kCTFrameProgressionAttributeName: CTFrameProgression.rightToLeft.rawValue] as CFDictionary)
+  for _ in 0..<40 {
+    context.beginPDFPage(nil)
+    CTFrameDraw(frame, context)
+    context.endPDFPage()
+  }
+  context.closePDF()
+  #expect(VerticalTextDetector.isVertical(pdfAt: url) == true)
+}
+
 @Test("A horizontally set Japanese PDF is not vertical")
 func detectsHorizontalPDF() throws {
   #expect(try detect(pages: [(sampleLines, false), (sampleLines, false)]) == false)
@@ -95,10 +126,10 @@ func unreadablePDFGivesNoAnswer() {
 
 @Test("Pages with little Japanese text do not vote")
 func littleTextDoesNotVote() {
-  let characters = (0..<10).map { index in
-    (character: UInt16(0x3042), bounds: CGRect(x: 0, y: -index * 12, width: 12, height: 12))
+  let boxes = (0..<10).map { index in
+    CGRect(x: 0, y: -index * 12, width: 12, height: 12)
   }
-  #expect(VerticalTextDetector.isVertical(characters: characters) == nil)
+  #expect(VerticalTextDetector.isVertical(characterBoxes: boxes) == nil)
 }
 
 @Test("Sampled pages are distinct, in range, and skip the front and back matter")
