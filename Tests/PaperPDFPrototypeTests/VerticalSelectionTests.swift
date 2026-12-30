@@ -75,10 +75,12 @@ func tiltedSelectionIsRepaired() throws {
   // What PDFKit does in the books this happens in.
   lines.first?.transform = CATransform3DMakeRotation(0.6, 0, 0, 1)
   RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-  #expect(VerticalSelection.selectionLayers(in: layer).allSatisfy(\.isHidden))
+  let visibleLines = VerticalSelection.selectionLayers(in: layer).filter { !$0.isHidden }
+  #expect(visibleLines.isEmpty)
   let columns = VerticalSelection.replacements(in: layer)
   #expect(columns.count == 2)
-  #expect(columns.allSatisfy { $0.frame.height > $0.frame.width * 5 })
+  let shortColumns = columns.filter { $0.frame.height < $0.frame.width * 5 }
+  #expect(shortColumns.isEmpty)
 
   view.clearSelection()
   RunLoop.main.run(until: Date().addingTimeInterval(0.3))
