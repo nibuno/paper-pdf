@@ -50,7 +50,7 @@ public enum VerticalTextDetector {
   /// and to its right in horizontal text. The order of the characters is not
   /// used: PDFKit reads some vertical pages across the columns.
   /// Boxes are in page coordinates, which grow upward.
-  static func isVertical(characterBoxes boxes: [CGRect]) -> Bool? {
+  public static func isVertical(characterBoxes boxes: [CGRect]) -> Bool? {
     var down = 0
     var across = 0
     for box in boxes {
@@ -82,7 +82,7 @@ public enum VerticalTextDetector {
     return down > across
   }
 
-  private static func japaneseCharacterBoxes(on page: PDFPage) -> [CGRect] {
+  public static func japaneseCharacterBoxes(on page: PDFPage) -> [CGRect] {
     let text = (page.string ?? "") as NSString
     var boxes: [CGRect] = []
     for index in 0..<text.length where isJapanese(text.character(at: index)) {

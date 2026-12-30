@@ -360,6 +360,39 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var scrollDelta: CGFloat = 0
   private var didTurnPageDuringGesture = false
   private var lastWheelPageTurnAt: TimeInterval = 0
+  private(set) var screenUpdateObserver: CFRunLoopObserver?
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if let screenUpdateObserver {
+      CFRunLoopObserverInvalidate(screenUpdateObserver)
+      self.screenUpdateObserver = nil
+    }
+    guard window != nil else { return }
+    // Core Animation sends layer changes to the screen from a run loop
+    // observer of order 2,000,000. Running right before it catches the white
+    // sheets PDFKit has added since, before they are ever seen.
+    let observer = CFRunLoopObserverCreateWithHandler(
+      nil, CFRunLoopActivity([.beforeWaiting, .exit]).rawValue, true, 1_999_999
+    ) { [weak self] _, _ in
+      MainActor.assumeIsolated {
+        self?.repairVisiblePages()
+      }
+    }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    screenUpdateObserver = observer
+  }
+
+  private func repairVisiblePages() {
+    for overlay in paperOverlays.values {
+      guard let pageLayer = overlay.superview?.layer else { continue }
+      overlay.paintPageBackground()
+      guard let page = document?.page(at: overlay.pageIndex), page.rotation == 0 else { continue }
+      VerticalSelection.repair(pageLayer: pageLayer, pageBox: page.bounds(for: displayBox)) {
+        currentSelection.map { VerticalSelection.columns(of: $0, on: page) } ?? []
+      }
+    }
+  }
 
   func zoomInStep() {
     autoScales = false
@@ -964,7 +997,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     return shortest
   }
 
-  private func makeAnnotation(for stroke: InkStroke) -> PDFAnnotation? {
+  func makeAnnotation(for stroke: InkStroke) -> PDFAnnotation? {
     if let lines = stroke.textLines, !lines.isEmpty {
       return makeTextHighlight(for: stroke, lines: lines.map(CGRect.init))
     }
@@ -1013,7 +1046,15 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
 
   private func makeTextHighlight(for stroke: InkStroke, lines: [CGRect]) -> PDFAnnotation {
     let bounds = lines.dropFirst().reduce(lines[0]) { $0.union($1) }
-    let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
+    let annotation: PDFAnnotation
+    if lines.contains(where: { $0.height > $0.width * 1.5 }) {
+      let columns = ColumnHighlightAnnotation(
+        bounds: bounds, forType: .highlight, withProperties: nil)
+      columns.columns = lines
+      annotation = columns
+    } else {
+      annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
+    }
     // One quadrilateral per line, relative to the annotation's origin, in the
     // order PDFKit expects: top left, top right, bottom left, bottom right.
     annotation.quadrilateralPoints = lines.flatMap { line in
@@ -1047,9 +1088,14 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     for page in selection.pages {
       let pageIndex = document.index(for: page)
       let pageLines = lines.filter { $0.pages.contains(page) }
-      let rects = pageLines
-        .map { $0.bounds(for: page).insetBy(dx: -0.5, dy: -1) }
-        .filter { $0.width > 1 && $0.height > 1 }
+      let isVertical = VerticalTextDetector.isVertical(
+        characterBoxes: VerticalTextDetector.japaneseCharacterBoxes(on: page)) == true
+      // PDFKit's lines can span several columns of vertical text.
+      let rects = isVertical
+        ? VerticalSelection.columns(of: selection, on: page).map { $0.insetBy(dx: -1, dy: -0.5) }
+        : pageLines
+          .map { $0.bounds(for: page).insetBy(dx: -0.5, dy: -1) }
+          .filter { $0.width > 1 && $0.height > 1 }
       guard pageIndex >= 0, !rects.isEmpty else { continue }
 
       let text = document.allowsCopying ? TextPassage.joining(lines: pageLines.compactMap(\.string)) : nil

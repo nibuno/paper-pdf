@@ -21,5 +21,9 @@ let package = Package(
       name: "PaperPDFCoreTests",
       dependencies: ["PaperPDFCore"]
     ),
+    .testTarget(
+      name: "PaperPDFPrototypeTests",
+      dependencies: ["PaperPDFPrototype"]
+    ),
   ]
 )

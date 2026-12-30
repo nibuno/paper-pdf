@@ -66,7 +66,11 @@ final class PaperWearOverlayView: NSView {
   /// as paper, and swap the preview for one on paper, or hide it until that
   /// is ready. If PDFKit's private layer layout changes, this does nothing
   /// and the flash returns.
-  private func paintPageBackground() {
+  ///
+  /// PDFKit adds the preview at its own pace, so `PencilPDFView` also calls
+  /// this just before each screen update. It must change nothing when there is
+  /// nothing to fix, or it would trigger another update.
+  func paintPageBackground() {
     guard let sublayers = superview?.layer?.sublayers else { return }
 
     if let sheet = sublayers.first,
@@ -74,7 +78,10 @@ final class PaperWearOverlayView: NSView {
       let color = sheet.backgroundColor,
       color != PaperPalette.paper
     {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
       sheet.backgroundColor = PaperPalette.paper
+      CATransaction.commit()
     }
 
     // PDFKit may put its own preview back, for example after zooming.
@@ -84,6 +91,9 @@ final class PaperWearOverlayView: NSView {
       }
     }
     guard let previewLayer else { return }
+    let showsPDFKitPreview = previewLayer.contents is NSImage
+    guard preview == nil ? showsPDFKitPreview && !previewLayer.isHidden : showsPDFKitPreview
+    else { return }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     if let preview {
