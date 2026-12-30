@@ -5,7 +5,7 @@ import Testing
 @testable import PaperPDFPrototype
 
 @MainActor
-private func makeBook(pageCount: Int) throws -> URL {
+func makeBook(pageCount: Int) throws -> URL {
   let url = FileManager.default.temporaryDirectory
     .appendingPathComponent("\(UUID().uuidString).pdf")
   var box = CGRect(x: 0, y: 0, width: 400, height: 600)
