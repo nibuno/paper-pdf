@@ -103,7 +103,7 @@ struct VerticalDrag {
     var needsRepair = false
     for index in pages {
       guard let page = document.page(at: index), let info = regions[index],
-        let layout = Layout(page, regions: info) else { return nil }
+        let layout = info.listLayout ?? Layout(page, regions: info) else { return nil }
       let columns = first.page === last.page
         ? info.columnLimits(from: first.point, to: last.point) : nil
       var lo = 0
@@ -118,6 +118,8 @@ struct VerticalDrag {
       }
       let span = layout.glyphs[min(lo, hi)...max(lo, hi)]
       let native = indices(original, page)
+      // A list may have no native selection, or only an unrelated digit.
+      if !info.listCells.isEmpty && span.contains(where: \.recovered) { needsRepair = true }
       // Keep native selection unless a genuine order inversion causes
       // loss or inclusion of an unrelated run, not an off-by-one at an edge.
       let reversed = zip(span, span.dropFirst()).contains { $0.range.location > $1.range.location }
@@ -150,7 +152,7 @@ struct VerticalDrag {
     return NSRange(location: digit.location - 2, length: 1)
   }
 
-  private struct Glyph {
+  fileprivate struct Glyph {
     let range: NSRange
     let box: CGRect
     let text: String
@@ -164,6 +166,9 @@ struct VerticalDrag {
     let width: CGFloat
     let noteArea: CGRect?
     let margins: [CGRect]
+    let listCells: [VerticalList.Cell]
+    let listColumns: [CGRect]
+    fileprivate var listLayout: Layout?
 
     // Require several smaller columns with a shared top below the body.
     // A single short column, ruby or a page number is not enough.
@@ -197,6 +202,11 @@ struct VerticalDrag {
       guard !widths.isEmpty else { return nil }
       let em = widths[widths.count / 2]
       width = em
+      listCells = text.contains("■ ■ ") ?
+        VerticalList.cells(on: page, lines: full.selectionsByLine(), em: em) : []
+      listColumns = Dictionary(grouping: listCells, by: { $0.box.midX }).values.map { cells in
+        cells.reduce(CGRect.null) { $0.union($1.box) }
+      }
       noteArea = Self.noteArea(in: boxes, crop: crop, em: em)
 
       // Identify complete lines before testing partial selections. A single
@@ -214,6 +224,40 @@ struct VerticalDrag {
         guard folio || (atTop && box.width > 1.5 * box.height) else { return nil }
         return box.insetBy(dx: -1, dy: -1)
       }
+      if !listCells.isEmpty { listLayout = Layout(page, regions: self) }
+    }
+
+    func listPreview(from start: CGPoint, to end: CGPoint, crop: CGRect) -> [CGRect]? {
+      guard let layout = listLayout else { return nil }
+      let columns = columnLimits(from: start, to: end)
+      guard let a = layout.nearest(start, in: columns), let b = layout.nearest(end, in: columns)
+      else { return nil }
+      let span = layout.glyphs[min(a, b)...max(a, b)]
+      guard span.contains(where: \.recovered) else { return nil }
+      return layout.columnRects(span)?.map { $0.normalized(in: crop) }
+    }
+
+    /// Half-width digits can be separate PDF lines, even separate strokes.
+    /// Infer their cell from adjacent body text on the same vertical axis.
+    func digitCells(padding: CGFloat) -> [(source: CGRect, cell: CGRect)] {
+      let body = (boxes + listColumns).filter {
+        $0.height > 2 * width && abs($0.width - width) < width * 0.2
+      }
+      return zip(lines, boxes).compactMap { line, box in
+        guard box.width < 0.75 * width, box.height > 0.9 * width, box.height < 2 * width,
+          let value = line.string, value.count == 1, value.first?.isNumber == true,
+          !isNote(box), !isMargin(box) else { return nil }
+        let aligned = body.filter { abs($0.midX - box.midX) < width * 0.15 }
+        let above = aligned.filter { $0.minY > box.midY }.map(\.minY).min()
+        let below = aligned.filter { $0.maxY < box.midY }.map(\.maxY).max()
+        let top = above.flatMap { $0 - box.midY < width ? $0 - padding : nil }
+        let bottom = below.flatMap { box.midY - $0 < width ? $0 + padding : nil }
+        guard top != nil || bottom != nil else { return nil }
+        let y = bottom ?? ((top ?? box.maxY) - width)
+        let height = (top ?? (y + width)) - y
+        guard height > 0.6 * width && height < 1.5 * width else { return nil }
+        return (box, CGRect(x: box.midX - width / 2, y: y, width: width, height: height))
+      }
     }
 
     func isMargin(_ box: CGRect) -> Bool {
@@ -224,7 +268,7 @@ struct VerticalDrag {
     /// vertical body block. A drag down a column can drift through the
     /// gutter. Switching columns on that drift adds a whole line of text.
     func columnLimits(from start: CGPoint, to end: CGPoint) -> ClosedRange<CGFloat>? {
-      let body = boxes.filter {
+      let body = (boxes + listColumns).filter {
         !isNote($0) && $0.width >= 0.8 * width && $0.width <= 1.35 * width
           && $0.height >= 3 * width
       }
@@ -255,7 +299,7 @@ struct VerticalDrag {
   }
 
   @MainActor
-  private struct Layout {
+  fileprivate struct Layout {
     let glyphs: [Glyph]
     let width: CGFloat
     let excluded: IndexSet
@@ -273,6 +317,10 @@ struct VerticalDrag {
       // lines before measuring individual characters in page coordinates.
       var items = [Glyph]()
       let source = text as NSString
+      for cell in regions.listCells {
+        let range = NSRange(location: cell.index, length: 1)
+        items.append(Glyph(range: range, box: cell.box, text: source.substring(with: range), recovered: true))
+      }
       for (line, box) in zip(regions.lines, regions.boxes) {
         if regions.isMargin(box) || regions.isNote(box) {
           excludedIndices.formUnion(VerticalDrag.indices(line, page))
@@ -374,11 +422,8 @@ struct VerticalDrag {
       return i
     }
 
-    func append(_ span: ArraySlice<Glyph>, to selection: PDFSelection, page: PDFPage) -> Passage? {
+    func columnRects(_ span: ArraySlice<Glyph>) -> [CGRect]? {
       var columns = [CGRect]()
-      var ranges = [NSRange]()
-      var expected = IndexSet()
-      var text = ""
       for glyph in span {
         let box = glyph.box
         if let last = columns.last, abs(last.midX - box.midX) < width * 0.45 {
@@ -387,6 +432,16 @@ struct VerticalDrag {
         } else {
           columns.append(box)
         }
+      }
+      return columns
+    }
+
+    func append(_ span: ArraySlice<Glyph>, to selection: PDFSelection, page: PDFPage) -> Passage? {
+      guard let columns = columnRects(span) else { return nil }
+      var ranges = [NSRange]()
+      var expected = IndexSet()
+      var text = ""
+      for glyph in span {
         text += glyph.text
         if let last = ranges.last, NSMaxRange(last) == glyph.range.location {
           ranges[ranges.count - 1].length += glyph.range.length
@@ -410,13 +465,15 @@ struct VerticalDrag {
         })
       else { return nil }
       let crop = page.bounds(for: .cropBox)
-      let rects = span.filter(\.recovered).map { glyph in
-        CGRect(
-          x: (glyph.box.minX - crop.minX) / crop.width,
-          y: (glyph.box.minY - crop.minY) / crop.height,
-          width: glyph.box.width / crop.width, height: glyph.box.height / crop.height)
-      }
+      let rects = span.filter(\.recovered).map { $0.box.normalized(in: crop) }
       return Passage(text: text, columns: columns, missingSelectionRects: rects)
     }
+  }
+}
+
+private extension CGRect {
+  func normalized(in crop: CGRect) -> CGRect {
+    CGRect(x: (minX - crop.minX) / crop.width, y: (minY - crop.minY) / crop.height,
+           width: width / crop.width, height: height / crop.height)
   }
 }

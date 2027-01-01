@@ -556,3 +556,50 @@ func verticalStopClearance() throws {
   stroke.textLines = [PDFRect(row)]
   #expect(view.makeAnnotation(for: stroke)?.bounds == row)
 }
+
+@MainActor
+@Test("A separately saved half-width digit has the same highlight width as the column")
+func verticalDigitWidth() throws {
+  let content = twoColumns + """
+
+  BT /V 14 Tf 1 0 0 1 252 540 Tm <\(hex("あいうえお"))> Tj ET
+  BT /H 14 Tf 0.5 0 0 1 248.5 458 Tm <\(hex("1"))> Tj ET
+  BT /V 14 Tf 1 0 0 1 252 456 Tm <\(hex("かきくけこ"))> Tj ET
+  """
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0))
+  let source = try #require(page.string as NSString?)
+  let selected = try #require(page.selection(for: source.range(of: "1")))
+  let original = selected.bounds(for: page).insetBy(dx: -0.5, dy: -1)
+  let view = PencilPDFView()
+  view.document = doc
+  let stroke = InkStroke(pageIndex: 0, points: [], kind: .highlighter,
+                         textLines: [PDFRect(original)], text: "1")
+  let ink = try #require(view.makeAnnotation(for: stroke) as? ColumnHighlightAnnotation)
+  let digit = try #require(ink.columns.first)
+  #expect(digit.width > original.width)
+  #expect(abs(digit.width - 15) < 0.1)
+  #expect(abs(digit.midX - original.midX) < 0.1)
+  #expect(stroke.textLines == [PDFRect(original)])
+}
+
+@MainActor
+@Test("Checkbox text positions include kerning and exclude the marker")
+func verticalListPositions() throws {
+  let content = """
+    BT /V 1 Tf
+    11 0 0 11 248 540 Tm <25A0> Tj
+    0 -11 11 0 244 529 Tm <0020> Tj
+    14 0 0 14 248 526 Tm [<\(hex("春夏"))> -250 <\(hex("秋冬"))>] TJ
+    11 0 0 11 224 540 Tm <25A0> Tj
+    14 0 0 14 224 526 Tm <\(hex("月火水木金"))> Tj
+    ET
+    """
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0)?.pageRef)
+  let runs = VerticalList.Positions().scan(page, em: 14)
+  #expect(runs.map(\.count) == [4, 5])
+  #expect(runs.first?.first?.midX == 248)
+  #expect(runs.first?.last?.minY == 473.5)
+  #expect(runs.last?.last?.minY == 456)
+}
