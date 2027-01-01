@@ -154,6 +154,11 @@ final class ReaderModel: ObservableObject {
       UserDefaults.standard.set(highlighterFollowsText, forKey: "highlighterFollowsText")
     }
   }
+  @Published var cursorTurnSpeed = UserDefaults.standard.string(forKey: "cursorTurnSpeed")
+    .flatMap(CursorTurnSpeed.init(rawValue:)) ?? .standard {
+    didSet { UserDefaults.standard.set(cursorTurnSpeed.rawValue, forKey: "cursorTurnSpeed") }
+  }
+
   @Published var readingLayout: ReadingLayout {
     didSet {
       UserDefaults.standard.set(readingLayout.rawValue, forKey: "readingLayout")

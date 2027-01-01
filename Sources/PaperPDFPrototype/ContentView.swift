@@ -764,12 +764,25 @@ struct ContentView: View {
           set: { model.setBindsOnRight($0) }
         )
       )
+      Divider()
+      Menu("カーソルでめくる") {
+        Text(model.bindsOnRight ? "左端で進む・右端で戻る" : "右端で進む・左端で戻る")
+        Text("紙の端から余白へ、横に振ります")
+        Divider()
+        Picker("カーソルの速さ", selection: $model.cursorTurnSpeed) {
+          ForEach(CursorTurnSpeed.allCases, id: \.self) { speed in
+            Text(speed.label).tag(speed)
+          }
+        }
+        .labelsHidden()
+        .pickerStyle(.inline)
+      }
     } label: {
       Text(model.readingLayout.label)
     }
     .fixedSize()
     .accessibilityLabel("表示、\(model.readingLayout.label)")
-    .help("連続スクロール、1ページ送り、見開きと、本の綴じ方を切り替えます")
+    .help("表示形式、本の綴じ方、カーソルでのページ送りを設定します")
   }
 
   private var zoomMenu: some View {

@@ -37,6 +37,7 @@ struct PDFReaderView: NSViewRepresentable {
     if view.document !== model.document {
       let restorePageIndex = model.currentPageIndex
       model.beginRestoringPage(to: restorePageIndex)
+      surface.cancelCursorTurn()
       view.prepareForDocumentChange()
       view.document = model.document
       view.sync(strokes: model.strokes)
@@ -63,6 +64,7 @@ struct PDFReaderView: NSViewRepresentable {
       preferredStickyNote: model.selectedStickyNote
     )
     surface.readingLayout = model.readingLayout
+    surface.cursorTurnSpeed = model.cursorTurnSpeed
   }
 
   @MainActor
@@ -241,6 +243,12 @@ final class PDFReaderSurface: NSView {
   }
 
   private let spreadShadow = SpreadShadowView()
+  private let turnHint = CursorTurnHint()
+  private var cursorTurn = CursorPageTurn()
+  private var mouseMonitor: Any?
+  var cursorTurnSpeed: CursorTurnSpeed = .standard {
+    didSet { if oldValue != cursorTurnSpeed { cancelCursorTurn() } }
+  }
 
   override init(frame: NSRect) {
     super.init(frame: frame)
@@ -248,6 +256,93 @@ final class PDFReaderSurface: NSView {
     layer?.backgroundColor = PaperPalette.desk.cgColor
     addSubview(pdfView)
     addSubview(spreadShadow)
+    turnHint.isHidden = true
+    addSubview(turnHint)
+    addTrackingArea(NSTrackingArea(
+      rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited],
+      owner: self, userInfo: nil))
+  }
+
+  func cancelCursorTurn() {
+    cursorTurn.cancel()
+    turnHint.isHidden = true
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    cancelCursorTurn()
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    cancelCursorTurn()
+  }
+
+  // PDFKit's nested views handle their own mouse movement. Observe events
+  // locally without consuming them or changing the PDF's responder chain.
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if let mouseMonitor {
+      NSEvent.removeMonitor(mouseMonitor)
+      self.mouseMonitor = nil
+    }
+    cancelCursorTurn()
+    super.viewWillMove(toWindow: newWindow)
+    guard let newWindow else { return }
+    newWindow.acceptsMouseMovedEvents = true
+    let events: NSEvent.EventTypeMask = [
+      .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel
+    ]
+    mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+      MainActor.assumeIsolated {
+        guard let self, event.window === self.window else { return }
+        if event.type == .mouseMoved {
+          self.handlePointer(event)
+        } else {
+          self.cancelCursorTurn()
+        }
+      }
+      return event
+    }
+  }
+
+  private func handlePointer(_ event: NSEvent) {
+    guard let window, window.isKeyWindow, window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor,
+      !(window.firstResponder is NSTextView), pdfView.document != nil,
+      cursorTurnSpeed != .off, NSEvent.pressedMouseButtons == 0,
+      event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty
+    else {
+      cancelCursorTurn()
+      return
+    }
+    let point = convert(event.locationInWindow, from: nil)
+    guard CursorPageTurn.inBand(point, bounds: bounds) else {
+      cancelCursorTurn()
+      return
+    }
+    let paper = visiblePaper
+    if let edge = cursorTurn.move(
+      to: point, at: event.timestamp, in: bounds, paper: paper, speed: cursorTurnSpeed
+    ) {
+      turnHint.isHidden = true
+      pdfView.turnPage(toward: edge)
+      return
+    }
+    let nearEdge = min(point.x - paper.minX, paper.maxX - point.x)
+    if nearEdge < CursorPageTurn.rearmDistance {
+      turnHint.show(at: point.x < paper.midX ? .left : .right, paper: paper, in: bounds)
+    } else {
+      turnHint.isHidden = true
+    }
+  }
+
+  // The two pages form a single target. The centre seam must never turn
+  // pages, and zoomed-in content should use the visible viewport edges.
+  private var visiblePaper: CGRect {
+    let spread = pdfView.visiblePages.reduce(CGRect.null) { rect, page in
+      let pageRect = pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
+      return rect.union(pageRect)
+    }
+    guard !spread.isEmpty else { return bounds }
+    let visible = convert(spread, from: pdfView).intersection(bounds)
+    return visible.isEmpty ? bounds : visible
   }
 
   @available(*, unavailable)
@@ -363,7 +458,10 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var selectedStickyNoteID: UUID?
   private var storedPageVisits: [Int: Int] = [:]
   private var paperOverlays: [ObjectIdentifier: PaperWearOverlayView] = [:]
-  private var paperPreviews: PaperPreviewCache?
+  private(set) var paperPreviews: PaperPreviewCache?
+  private var pendingTurn: Int?
+  private var turnTask: Task<Void, Never>?
+  private(set) var turnCovers: [CALayer] = []
   private var erasedStrokeIDsDuringGesture: Set<UUID> = []
   private var readingLayout: ReadingLayout = .continuous
   private var bindsOnRight = false
@@ -378,6 +476,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       CFRunLoopObserverInvalidate(screenUpdateObserver)
       self.screenUpdateObserver = nil
     }
+    cancelPageTurn()
     guard window != nil else { return }
     // Core Animation sends layer changes to the screen from a run loop
     // observer of order 2,000,000. Running right before it catches the white
@@ -394,6 +493,10 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   private func repairVisiblePages() {
+    // The initial overlay request can precede PDFKit's fit-to-view layout.
+    if let paperPreviews, abs(paperPreviews.pixelsPerPoint - previewScale) > 0.0001 {
+      refreshPreviews()
+    }
     if let repairedDrag, !repairedDrag.matches(currentSelection) { self.repairedDrag = nil }
     for overlay in paperOverlays.values {
       guard let pageLayer = overlay.superview?.layer else { continue }
@@ -425,6 +528,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   func goToPage(at pageIndex: Int) {
+    cancelPageTurn()
     guard let document,
       pageIndex >= 0,
       pageIndex < document.pageCount,
@@ -437,6 +541,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   /// Marks a passage and scrolls to it, leaving the reader's own text
   /// selection alone.
   func showPassage(_ range: NSRange, onPageAt pageIndex: Int, movesFocus: Bool) {
+    cancelPageTurn()
     guard let page = document?.page(at: pageIndex) else { return }
     if let passage = page.selection(for: range) {
       passage.color = NSColor.systemOrange.withAlphaComponent(0.55)
@@ -476,6 +581,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     preferredStickyNote: StickyNote?
   ) {
     guard readingLayout != newLayout || bindsOnRight != newBindsOnRight else { return }
+    cancelPageTurn()
+    (superview as? PDFReaderSurface)?.cancelCursorTurn()
 
     if readingLayout == newLayout, newLayout != .twoPage {
       // One page at a time looks the same either way: only the arrow keys and
@@ -576,15 +683,16 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
 
     switch event.keyCode {
     case 123:  // Left Arrow
-      turnPage(forward: bindsOnRight)
+      turnPage(toward: .left)
     case 124:  // Right Arrow
-      turnPage(forward: !bindsOnRight)
+      turnPage(toward: .right)
     default:
       super.keyDown(with: event)
     }
   }
 
   override func mouseDown(with event: NSEvent) {
+    cancelPageTurn()
     let viewPoint = convert(event.locationInWindow, from: nil)
     let pointedPage = page(for: viewPoint, nearest: false)
     gestureID &+= 1
@@ -797,9 +905,13 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     }
   }
 
+  func turnPage(toward edge: PaperEdge) {
+    turnPage(forward: (edge == .left) == bindsOnRight)
+  }
+
   private func turnPage(forward: Bool) {
     guard let document, let currentPage else { return }
-    let currentIndex = document.index(for: currentPage)
+    let currentIndex = pendingTurn ?? document.index(for: currentPage)
     let targetIndex: Int
 
     switch readingLayout {
@@ -819,12 +931,108 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       }
     }
 
-    guard targetIndex >= 0,
-      targetIndex < document.pageCount,
-      let targetPage = document.page(at: targetIndex)
-    else { return }
-    go(to: targetPage)
+    guard targetIndex >= 0, targetIndex < document.pageCount else { return }
+    requestPageTurn(to: targetIndex, in: document)
   }
+
+  private var previewScale: CGFloat {
+    scaleFactor * (window?.backingScaleFactor ?? 1)
+  }
+
+  private func prefetch(_ cache: PaperPreviewCache, at index: Int) {
+    cache.prefetch(around: index, twoPage: readingLayout == .twoPage, pixelsPerPoint: previewScale)
+  }
+
+  private func refreshPreviews() {
+    guard let document, let currentPage, let paperPreviews else { return }
+    let index = pendingTurn ?? document.index(for: currentPage)
+    prefetch(paperPreviews, at: index)
+  }
+
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    cancelPageTurn()
+    refreshPreviews()
+  }
+
+  private func requestPageTurn(to index: Int, in document: PDFDocument) {
+    guard readingLayout.isPaged, pageOverlayViewProvider != nil,
+          let cache = paperPreviews(for: document) else {
+      cancelPageTurn()
+      if let page = document.page(at: index) { go(to: page) }
+      return
+    }
+    // Keep any existing covers until the replacement spread can be shown.
+    turnTask?.cancel()
+    turnTask = nil
+    prefetch(cache, at: index)
+    let pages = cache.pages(containing: index, twoPage: readingLayout == .twoPage)
+    pendingTurn = index
+    if cache.finished(pages) {
+      displayTurn(pages, in: document, cache: cache)
+      return
+    }
+    // A jump or very rapid turns can outrun prefetch. Keep the current
+    // spread intact while preparing the pair. Never block the main thread
+    // or leave navigation stuck on an unreadable or slow page.
+    turnTask = Task { [weak self, weak document, weak cache] in
+      let deadline = CACurrentMediaTime() + 0.30
+      while CACurrentMediaTime() < deadline && cache?.finished(pages) == false {
+        do { try await Task.sleep(for: .milliseconds(8)) } catch { return }
+      }
+      guard !Task.isCancelled, let self, let document, let cache,
+            self.document === document, self.paperPreviews === cache, self.pendingTurn == index else { return }
+      self.displayTurn(pages, in: document, cache: cache)
+    }
+  }
+
+  private func displayTurn(_ indices: [Int], in document: PDFDocument, cache: PaperPreviewCache) {
+    turnTask = nil
+    cancelPageTurn()
+    guard let start = indices.first, let page = document.page(at: start) else { return }
+    let images = indices.compactMap { cache.image(forPageAt: $0) }
+    let scale = cache.pixelsPerPoint
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    go(to: page)
+    guard images.count == indices.count else { return }
+    layoutSubtreeIfNeeded()
+    guard abs(scale - previewScale) < 0.01 else { return }
+    let overlays = indices.compactMap { index -> PaperWearOverlayView? in
+      guard let page = document.page(at: index) else { return nil }
+      return paperOverlays[ObjectIdentifier(page)]
+    }
+    guard overlays.count == indices.count else { return }
+    let covers = zip(overlays, images).compactMap { $0.turnLayer(image: $1) }
+    guard covers.count == indices.count else { return }
+    for (overlay, cover) in zip(overlays, covers) {
+      overlay.superview?.layer?.addSublayer(cover)
+    }
+    turnCovers = covers
+    turnTask = Task { [weak self] in
+      let deadline = CACurrentMediaTime() + 0.5
+      repeat {
+        do { try await Task.sleep(for: .milliseconds(12)) } catch { return }
+        guard !Task.isCancelled, let self else { return }
+        if abs(self.previewScale - scale) >= 0.01 || overlays.allSatisfy({ $0.visibleTilesReady(at: scale) }) { break }
+      } while CACurrentMediaTime() < deadline
+      self?.cancelPageTurn()
+    }
+  }
+
+  private func cancelPageTurn() {
+    pendingTurn = nil
+    turnTask?.cancel()
+    turnTask = nil
+    guard !turnCovers.isEmpty else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    turnCovers.forEach { $0.removeFromSuperlayer() }
+    turnCovers.removeAll()
+    CATransaction.commit()
+  }
+
 
   private func resetScrollGesture() {
     scrollDelta = 0
@@ -832,6 +1040,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   func prepareForDocumentChange() {
+    cancelPageTurn()
     gestureID &+= 1
     didFinishTextDrag = false
     dragStart = nil
@@ -932,7 +1141,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     guard pageIndex >= 0 else { return nil }
 
     let previews = paperPreviews(for: document)
-    previews?.prefetch(around: pageIndex)
+    if let previews { prefetch(previews, at: pageIndex) }
 
     let identifier = ObjectIdentifier(page)
     let overlay = paperOverlays[identifier] ?? PaperWearOverlayView(
