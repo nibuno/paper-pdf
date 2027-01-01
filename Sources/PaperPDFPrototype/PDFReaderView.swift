@@ -37,6 +37,7 @@ struct PDFReaderView: NSViewRepresentable {
     if view.document !== model.document {
       let restorePageIndex = model.currentPageIndex
       model.beginRestoringPage(to: restorePageIndex)
+      surface.cancelCursorTurn()
       view.prepareForDocumentChange()
       view.document = model.document
       view.sync(strokes: model.strokes)
@@ -63,6 +64,7 @@ struct PDFReaderView: NSViewRepresentable {
       preferredStickyNote: model.selectedStickyNote
     )
     surface.readingLayout = model.readingLayout
+    surface.cursorTurnSpeed = model.cursorTurnSpeed
   }
 
   @MainActor
@@ -241,6 +243,12 @@ final class PDFReaderSurface: NSView {
   }
 
   private let spreadShadow = SpreadShadowView()
+  private let turnHint = CursorTurnHint()
+  private var cursorTurn = CursorPageTurn()
+  private var mouseMonitor: Any?
+  var cursorTurnSpeed: CursorTurnSpeed = .standard {
+    didSet { if oldValue != cursorTurnSpeed { cancelCursorTurn() } }
+  }
 
   override init(frame: NSRect) {
     super.init(frame: frame)
@@ -248,6 +256,93 @@ final class PDFReaderSurface: NSView {
     layer?.backgroundColor = PaperPalette.desk.cgColor
     addSubview(pdfView)
     addSubview(spreadShadow)
+    turnHint.isHidden = true
+    addSubview(turnHint)
+    addTrackingArea(NSTrackingArea(
+      rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited],
+      owner: self, userInfo: nil))
+  }
+
+  func cancelCursorTurn() {
+    cursorTurn.cancel()
+    turnHint.isHidden = true
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    cancelCursorTurn()
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    cancelCursorTurn()
+  }
+
+  // PDFKit's nested views handle their own mouse movement. Observe events
+  // locally without consuming them or changing the PDF's responder chain.
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if let mouseMonitor {
+      NSEvent.removeMonitor(mouseMonitor)
+      self.mouseMonitor = nil
+    }
+    cancelCursorTurn()
+    super.viewWillMove(toWindow: newWindow)
+    guard let newWindow else { return }
+    newWindow.acceptsMouseMovedEvents = true
+    let events: NSEvent.EventTypeMask = [
+      .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel
+    ]
+    mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+      MainActor.assumeIsolated {
+        guard let self, event.window === self.window else { return }
+        if event.type == .mouseMoved {
+          self.handlePointer(event)
+        } else {
+          self.cancelCursorTurn()
+        }
+      }
+      return event
+    }
+  }
+
+  private func handlePointer(_ event: NSEvent) {
+    guard let window, window.isKeyWindow, window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor,
+      !(window.firstResponder is NSTextView), pdfView.document != nil,
+      cursorTurnSpeed != .off, NSEvent.pressedMouseButtons == 0,
+      event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty
+    else {
+      cancelCursorTurn()
+      return
+    }
+    let point = convert(event.locationInWindow, from: nil)
+    guard CursorPageTurn.inBand(point, bounds: bounds) else {
+      cancelCursorTurn()
+      return
+    }
+    let paper = visiblePaper
+    if let edge = cursorTurn.move(
+      to: point, at: event.timestamp, in: bounds, paper: paper, speed: cursorTurnSpeed
+    ) {
+      turnHint.isHidden = true
+      pdfView.turnPage(toward: edge)
+      return
+    }
+    let nearEdge = min(point.x - paper.minX, paper.maxX - point.x)
+    if nearEdge < CursorPageTurn.rearmDistance {
+      turnHint.show(at: point.x < paper.midX ? .left : .right, paper: paper, in: bounds)
+    } else {
+      turnHint.isHidden = true
+    }
+  }
+
+  // The two pages form a single target. The centre seam must never turn
+  // pages, and zoomed-in content should use the visible viewport edges.
+  private var visiblePaper: CGRect {
+    let spread = pdfView.visiblePages.reduce(CGRect.null) { rect, page in
+      let pageRect = pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
+      return rect.union(pageRect)
+    }
+    guard !spread.isEmpty else { return bounds }
+    let visible = convert(spread, from: pdfView).intersection(bounds)
+    return visible.isEmpty ? bounds : visible
   }
 
   @available(*, unavailable)
@@ -476,6 +571,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     preferredStickyNote: StickyNote?
   ) {
     guard readingLayout != newLayout || bindsOnRight != newBindsOnRight else { return }
+    (superview as? PDFReaderSurface)?.cancelCursorTurn()
 
     if readingLayout == newLayout, newLayout != .twoPage {
       // One page at a time looks the same either way: only the arrow keys and
@@ -576,9 +672,9 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
 
     switch event.keyCode {
     case 123:  // Left Arrow
-      turnPage(forward: bindsOnRight)
+      turnPage(toward: .left)
     case 124:  // Right Arrow
-      turnPage(forward: !bindsOnRight)
+      turnPage(toward: .right)
     default:
       super.keyDown(with: event)
     }
@@ -795,6 +891,10 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
         self.onSelectionChanged?(self.readingSelectionText)
       }
     }
+  }
+
+  func turnPage(toward edge: PaperEdge) {
+    turnPage(forward: (edge == .left) == bindsOnRight)
   }
 
   private func turnPage(forward: Bool) {
