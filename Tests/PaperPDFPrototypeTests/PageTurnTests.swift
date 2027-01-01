@@ -298,3 +298,96 @@ func cursorWindowEvents() async throws {
   try await wait(0.1)
   #expect(visible() == [108, 109])
 }
+
+@MainActor
+@Test("Previews track the screen scale and only retain neighbouring spreads")
+func previewResolutionAndEviction() async throws {
+  let url = try makeBook(pageCount: 12)
+  defer { try? FileManager.default.removeItem(at: url) }
+  let cache = PaperPreviewCache(url: url, pageCount: 12)
+  func waitForImages(_ count: Int) async throws {
+    let deadline = CACurrentMediaTime() + 4
+    while cache.images.count < count && CACurrentMediaTime() < deadline { try await wait(0.025) }
+  }
+  cache.prefetch(around: 4, twoPage: true, pixelsPerPoint: 1)
+  try await waitForImages(6)
+  #expect(cache.images.keys.sorted() == [1, 2, 3, 4, 5, 6])
+  #expect(cache.images.values.allSatisfy { $0.height == 600 })
+  cache.prefetch(around: 6, twoPage: true, pixelsPerPoint: 2)
+  cache.prefetch(around: 11, twoPage: true, pixelsPerPoint: 2.5)
+  try await waitForImages(3)
+  #expect(cache.images.keys.sorted() == [9, 10, 11])
+  #expect(cache.images.values.allSatisfy { $0.height == 1500 })
+  cache.prefetch(around: 0, twoPage: true, pixelsPerPoint: 1)
+  try await waitForImages(3)
+  #expect(cache.images.keys.sorted() == [0, 1, 2])
+  cache.prefetch(around: 5, twoPage: false, pixelsPerPoint: 1)
+  try await waitForImages(3)
+  #expect(cache.images.keys.sorted() == [4, 5, 6])
+}
+
+@Test("Oversized pages respect the preview pixel budget")
+func previewBudget() throws {
+  for size in [CGSize(width: 400, height: 600), CGSize(width: 8000, height: 600),
+               CGSize(width: 100, height: 5000)] {
+    let height = try #require(PaperPreviewCache.pixelHeight(size: size, pixelsPerPoint: 20))
+    let width = (height * size.width / size.height).rounded()
+    #expect(max(height, width) <= 4096)
+    #expect(width * height <= 6_291_456)
+  }
+}
+
+@MainActor
+@Test("Both prepared pages stay above incomplete tiles and leave together")
+func turnWithPreparedSpread() async throws {
+  let url = try makeBook(pageCount: 12)
+  defer { try? FileManager.default.removeItem(at: url) }
+  _ = NSApplication.shared
+  let surface = PDFReaderSurface(frame: cursorBounds)
+  let window = NSWindow(contentRect: cursorBounds, styleMask: [.titled], backing: .buffered, defer: false)
+  window.isReleasedWhenClosed = false
+  window.contentView = surface
+  defer { window.close() }
+  let view = surface.pdfView
+  view.autoScales = true
+  view.pageOverlayViewProvider = view
+  let doc = try #require(PDFDocument(url: url))
+  doc.delegate = PaperPageFactory.shared
+  view.document = doc
+  surface.readingLayout = .twoPage
+  view.apply(readingLayout: .twoPage, bindsOnRight: true, preferredStickyNote: nil)
+  window.orderBack(nil)
+  view.goToPage(at: 3)
+  let deadline = CACurrentMediaTime() + 5
+  while CACurrentMediaTime() < deadline {
+    try await wait(0.03)
+    if let cache = view.paperPreviews, cache.image(forPageAt: 5) != nil,
+       cache.image(forPageAt: 6) != nil, cache.pixelsPerPoint == view.scaleFactor * window.backingScaleFactor {
+      break
+    }
+  }
+  func visible() -> [Int] { view.visiblePages.map { doc.index(for: $0) }.sorted() }
+  view.turnPage(toward: .left)
+  #expect(visible() == [5, 6])
+  let covers = view.turnCovers
+  try #require(covers.count == 2)
+  for cover in covers {
+    let image = try #require(cover.contents)
+    let height = (image as! CGImage).height
+    #expect(abs(CGFloat(height) - 600 * view.scaleFactor * window.backingScaleFactor) <= 1)
+    #expect(!cover.frame.isEmpty)
+    #expect(cover.superlayer != nil)
+  }
+  try await wait(0.7)
+  #expect(view.turnCovers.isEmpty)
+  #expect(covers.allSatisfy { $0.superlayer == nil })
+  view.turnPage(toward: .left)
+  view.turnPage(toward: .left)
+  try await wait(0.7)
+  #expect(visible() == [9, 10])
+  view.turnPage(toward: .right)
+  view.goToPage(at: 1)
+  try await wait(0.6)
+  #expect(visible() == [1, 2])
+  #expect(view.turnCovers.isEmpty)
+}

@@ -1,25 +1,19 @@
 import AppKit
 import PDFKit
+import PaperPDFCore
 
-/// Paper previews of the pages around the ones in view.
-///
-/// When a page comes into view, PDFKit shows a low-resolution white preview
-/// until the page itself has been drawn, which flashed white on every page
-/// turn. Rendering the neighbouring pages ahead of time lets
-/// `PaperWearOverlayView` swap that preview for one on paper.
+/// Keep the currently visible spread and its neighbours at display resolution.
+/// A single worker always takes the next page from the latest request. An old
+/// zoom level or a jump across the book cannot queue a long tail of stale work.
 @MainActor
 final class PaperPreviewCache {
-  /// Sharp enough for the moment it is visible, small enough to keep several.
-  private static let pixelHeight: CGFloat = 1400
-  /// How many pages on each side of the visible one to keep ready.
-  private static let reach = 2
-
-  var onRender: ((Int, CGImage) -> Void)?
-
   private let renderer: PaperPreviewRenderer
   private let pageCount: Int
-  private var images: [Int: CGImage] = [:]
-  private var pending: Set<Int> = []
+  private(set) var pixelsPerPoint: CGFloat = 0
+  private var wanted: [Int] = []
+  private var worker: Task<Void, Never>?
+  private(set) var images: [Int: CGImage] = [:]
+  var onRender: ((Int, CGImage) -> Void)?
 
   init(url: URL, pageCount: Int) {
     renderer = PaperPreviewRenderer(url: url)
@@ -30,27 +24,60 @@ final class PaperPreviewCache {
     images[pageIndex]
   }
 
-  func prefetch(around pageIndex: Int) {
-    guard pageCount > 0 else { return }
-    images = images.filter { abs($0.key - pageIndex) <= Self.reach + 1 }
+  // Stop waiting if the background copy cannot render a page (e.g. locked).
+  func finished(_ indices: [Int]) -> Bool {
+    indices.allSatisfy { images[$0] != nil || !wanted.contains($0) }
+  }
 
-    // Nearest pages first, the next page before the previous one.
-    func priority(_ index: Int) -> Int {
-      let distance = abs(index - pageIndex) * 2
-      return index > pageIndex ? distance - 1 : distance
+  func pages(containing index: Int, twoPage: Bool) -> [Int] {
+    guard (0..<pageCount).contains(index) else { return [] }
+    return twoPage ? PageVisitTracker.spread(containing: index, pageCount: pageCount).sorted() : [index]
+  }
+
+  func prefetch(around index: Int, twoPage: Bool, pixelsPerPoint scale: CGFloat) {
+    let current = pages(containing: index, twoPage: twoPage)
+    guard let first = current.first, let last = current.last, scale.isFinite, scale > 0 else { return }
+    let next = pages(containing: last + 1, twoPage: twoPage)
+    let previous = pages(containing: first - 1, twoPage: twoPage)
+    let order = current + next + previous
+    let resized = abs(scale - pixelsPerPoint) > 0.0001
+    guard order != wanted || resized else { return }
+    if resized {
+      images.removeAll()
+      pixelsPerPoint = scale
     }
-    let range = max(0, pageIndex - Self.reach)...min(pageCount - 1, pageIndex + Self.reach)
-    let wanted = range.sorted { priority($0) < priority($1) }
-    for index in wanted where images[index] == nil && !pending.contains(index) {
-      pending.insert(index)
-      Task {
-        let image = await renderer.render(pageAt: index, pixelHeight: Self.pixelHeight)
-        pending.remove(index)
-        guard let image else { return }
-        images[index] = image
-        onRender?(index, image)
+    images = images.filter { order.contains($0.key) }
+    wanted = order
+    guard worker == nil else { return }
+    worker = Task { [weak self, renderer] in
+      while let index = self?.nextMissing, let scale = self?.pixelsPerPoint {
+        let image = await renderer.render(pageAt: index, pixelsPerPoint: scale)
+        guard let self, self.pixelsPerPoint == scale, self.wanted.contains(index) else { continue }
+        guard let image else {
+          self.wanted.removeAll { $0 == index }
+          continue
+        }
+        self.images[index] = image
+        self.onRender?(index, image)
       }
+      self?.worker = nil
     }
+  }
+
+  private var nextMissing: Int? {
+    wanted.first { images[$0] == nil }
+  }
+
+  // At most 24 MiB of RGBA pixels per page. Limit the long edge too,
+  // including for extremely narrow scans or unusually wide foldouts.
+  nonisolated static func pixelHeight(size: CGSize, pixelsPerPoint: CGFloat) -> CGFloat? {
+    guard size.width > 0, size.height > 0, pixelsPerPoint > 0,
+          size.width.isFinite, size.height.isFinite, pixelsPerPoint.isFinite else { return nil }
+    let scale = min(pixelsPerPoint, 4096 / max(size.width, size.height),
+                    sqrt(6_291_456 / (size.width * size.height)))
+    let height = (size.height * scale).rounded(.down)
+    guard height >= 1, (size.width / size.height * height).rounded() >= 1 else { return nil }
+    return height
   }
 }
 
@@ -72,7 +99,7 @@ private actor PaperPreviewRenderer {
     }
   }
 
-  func render(pageAt pageIndex: Int, pixelHeight: CGFloat) -> CGImage? {
+  func render(pageAt pageIndex: Int, pixelsPerPoint: CGFloat) -> CGImage? {
     if !didOpen {
       didOpen = true
       hasAccess = url.startAccessingSecurityScopedResource()
@@ -82,6 +109,10 @@ private actor PaperPreviewRenderer {
     guard let document, !document.isLocked, let page = document.page(at: pageIndex) else {
       return nil
     }
-    return PaperRenderer.image(of: page, pixelHeight: pixelHeight)
+    var size = page.bounds(for: .cropBox).size
+    if page.rotation % 180 != 0 { size = CGSize(width: size.height, height: size.width) }
+    guard let height = PaperPreviewCache.pixelHeight(size: size, pixelsPerPoint: pixelsPerPoint)
+    else { return nil }
+    return PaperRenderer.image(of: page, pixelHeight: height)
   }
 }

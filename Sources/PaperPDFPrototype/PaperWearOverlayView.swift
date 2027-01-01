@@ -16,7 +16,7 @@ final class PaperWearOverlayView: NSView {
   private var bindingEdge: PaperEdge
   private var showsGutter: Bool
   private var stickyMarkers: [StickyMarker]
-  private var preview: CGImage?
+  private weak var preview: CGImage?
   var missingSelectionRects: [CGRect] = [] {
     didSet { if oldValue != missingSelectionRects { needsDisplay = true } }
   }
@@ -63,6 +63,52 @@ final class PaperWearOverlayView: NSView {
     paintPageBackground()
   }
 
+  // Place both paper images above PDFKit's partially drawn tiles, below
+  // selection and the existing gutter / note overlays. Leave PDFKit's own
+  // layers untouched. If its layer hierarchy changes, fall back to normal drawing.
+  func turnLayer(image: CGImage) -> CALayer? {
+    guard let page = superview?.layer, !page.bounds.isEmpty,
+      let backing = sheets.dropFirst().first, !backing.bounds.isEmpty, backing.zPosition < 0 else { return nil }
+    let cover = CALayer()
+    cover.bounds = backing.bounds
+    cover.anchorPoint = backing.anchorPoint
+    cover.position = backing.position
+    cover.transform = backing.transform
+    cover.isGeometryFlipped = backing.isGeometryFlipped
+    cover.contentsGravity = backing.contentsGravity
+    cover.contentsRect = backing.contentsRect
+    cover.contentsScale = backing.contentsScale
+    cover.contents = image
+    cover.zPosition = -1
+    return cover
+  }
+
+  // A page can have a mix of empty and finished tiles for several frames.
+  // Check that their union covers the visible area before removing either image.
+  func visibleTilesReady(at scale: CGFloat) -> Bool {
+    guard let page = superview?.layer, let host = page.sublayers?.first(where: {
+      $0.zPosition < 0 && !$0.isHidden && $0.backgroundColor == nil && $0.sublayers?.isEmpty == false
+    }), let tiles = host.sublayers else { return false }
+    let visiblePage = convert(visibleRect, to: superview).intersection(page.bounds)
+    let visible = host.convert(visiblePage, from: page).intersection(host.bounds)
+    guard !visible.isEmpty else { return false }
+    var uncovered = CGPath(rect: visible, transform: nil)
+    // PDFKit first draws a coarse grid at the screen's backing scale.
+    // Ignore that grid even when it already spans the whole page.
+    for tile in tiles where !tile.isHidden && tile.opacity == 1 && tile.contents != nil
+      && abs(tile.contentsScale - scale) < 0.01 {
+      uncovered = uncovered.subtracting(CGPath(rect: tile.frame.insetBy(dx: -0.1, dy: -0.1), transform: nil))
+      if uncovered.isEmpty { return true }
+    }
+    return false
+  }
+
+  private var sheets: [CALayer] {
+    (superview?.layer?.sublayers ?? []).filter {
+      type(of: $0) == CALayer.self && $0.backgroundColor != nil
+    }
+  }
+
   /// Until PDFKit has drawn a page, two plain layers behind the drawing show
   /// through: a white sheet, and in front of it a white low-resolution preview
   /// that starts out blank. Both flash when turning pages. Paint them as paper
@@ -74,9 +120,7 @@ final class PaperWearOverlayView: NSView {
   /// this just before each screen update. It must change nothing when there is
   /// nothing to fix, or it would trigger another update.
   func paintPageBackground() {
-    let sheets = (superview?.layer?.sublayers ?? []).filter { sublayer in
-      type(of: sublayer) == CALayer.self && sublayer.backgroundColor != nil
-    }
+    let sheets = self.sheets
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer { CATransaction.commit() }
@@ -88,7 +132,7 @@ final class PaperWearOverlayView: NSView {
     guard let previewLayer = sheets.dropFirst().first else { return }
     // PDFKit may put its own preview back, for example after zooming.
     let showsPDFKitPreview = previewLayer.contents is NSImage
-    if let preview, showsPDFKitPreview || previewLayer.contents == nil {
+    if let preview, (previewLayer.contents as AnyObject?) !== preview {
       previewLayer.contents = preview
       previewLayer.isHidden = false
     } else if preview == nil, showsPDFKitPreview, !previewLayer.isHidden {
