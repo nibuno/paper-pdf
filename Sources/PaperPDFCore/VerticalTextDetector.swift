@@ -43,6 +43,10 @@ public enum VerticalTextDetector {
     return (0..<min(sampledPages, span)).map { first + $0 * span / min(sampledPages, span) }
   }
 
+  public static func isVertical(page: PDFPage) -> Bool {
+    isVertical(characterBoxes: japaneseCharacterBoxes(on: page)) == true
+  }
+
   /// One page's vote, or nil when it has too little Japanese text.
   ///
   /// Characters sit closer together along a line than the lines do to each

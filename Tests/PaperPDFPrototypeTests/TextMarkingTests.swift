@@ -154,3 +154,78 @@ func croppedCover(rotation: Int) throws {
   let corner = try #require(bitmap.colorAt(x: 5, y: 5))
   #expect(corner.redComponent - corner.blueComponent > 0.025)
 }
+
+/// PDFKit reads the horizontal digits and their preceding glyphs before
+/// all the body columns. The first column should never be part of this drag.
+private let mixedHeadings = (0...2).map { i in
+  let x = 320 - i * 28
+  let title = ["無関係な内容", "青色の花", "黄色の花"][i]
+  return """
+    BT /V 14 Tf 1 0 0 1 \(x) 550 Tm <\(hex("第"))> Tj ET
+    BT /H 14 Tf 1 0 0 1 \(x - 4) 524 Tm <\(hex(String(i + 1)))> Tj ET
+    BT /V 14 Tf 1 0 0 1 \(x) 522 Tm <\(hex("部" + title + firstColumn))> Tj ET
+    """
+}.joined(separator: "\n")
+
+@MainActor
+@Test("A horizontal heading digit does not select an unrelated column",
+      arguments: [false, true])
+func verticalHeadingDrag(reverse: Bool) throws {
+  let document = try #require(PDFDocument(data: makePDF(content: mixedHeadings)))
+  let page = try #require(document.page(at: 0))
+  let start = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 292, y: 528))
+  let end = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 264, y: 320))
+  // Use a truncated selection to exercise the repair even if a newer PDFKit
+  // version starts selecting the correct body text on its own.
+  let index = try #require((page.string as NSString?)?.range(of: "2").location)
+  let partial = try #require(page.selection(for: NSRange(location: index, length: 1)))
+  let fixed = try #require(VerticalDrag.repair(
+    partial, from: reverse ? end : start, to: reverse ? start : end))
+  #expect(fixed.text.hasPrefix("2部青色の花" + firstColumn + "第3部黄色の花"))
+  #expect(fixed.selection.string?.contains("無関係") == false)
+  #expect(fixed.selection.string?.contains("青色の花") == true)
+  #expect(fixed.passages[0]?.columns.count == 2)
+  #expect(!fixed.matches(partial))
+  #expect(VerticalDrag.repair(fixed.selection, from: start, to: end) == nil)
+}
+
+@MainActor
+@Test("A spread repairs the first page and stops inside the next column")
+func verticalSpreadDrag() throws {
+  let document = try #require(PDFDocument(data: makePDF(content: mixedHeadings)))
+  let other = try #require(PDFDocument(data: makePDF(content: twoColumns)))
+  let next = try #require(other.page(at: 0))
+  document.insert(next, at: 1)
+  let page = try #require(document.page(at: 0))
+  let start = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 292, y: 528))
+  let end = VerticalDrag.Endpoint(page: next, point: CGPoint(x: 300, y: 450))
+  let partial = try #require(next.selection(for: NSRange(location: 0, length: 6)))
+  let fixed = try #require(VerticalDrag.repair(partial, from: end, to: start))
+  #expect(fixed.selection.pages.count == 2)
+  #expect(fixed.passages[0]?.text.contains("青色の花") == true)
+  #expect(fixed.passages[1]?.text == String(firstColumn.prefix(7)))
+  #expect(!fixed.text.contains("無関係"))
+}
+
+@MainActor
+@Test("Ordinary vertical and horizontal drags keep PDFKit's native selection")
+func nativeSelectionIsKept() throws {
+  for content in [twoColumns, twoColumns.replacingOccurrences(of: "/V", with: "/H")] {
+    let document = try #require(PDFDocument(data: makePDF(content: content)))
+    let page = try #require(document.page(at: 0))
+    let selection = try #require(page.selection(for: NSRange(location: 0, length: 5)))
+    let start = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 300, y: 530))
+    let end = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 276, y: 410))
+    #expect(VerticalDrag.repair(selection, from: start, to: end) == nil)
+  }
+}
+
+@MainActor
+@Test("An ordinal must have a real prefix in the source")
+func verticalHeadingPrefix() {
+  let source: NSString = "第\n2\n部\n3"
+  #expect(VerticalDrag.ordinalPrefix(before: NSRange(location: 2, length: 1), in: source)
+    == NSRange(location: 0, length: 1))
+  #expect(VerticalDrag.ordinalPrefix(before: NSRange(location: 6, length: 1), in: source) == nil)
+  #expect(VerticalDrag.ordinalPrefix(before: NSRange(location: 0, length: 1), in: source) == nil)
+}
