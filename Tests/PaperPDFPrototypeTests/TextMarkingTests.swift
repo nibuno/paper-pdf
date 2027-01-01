@@ -264,3 +264,125 @@ func verticalHeadingPrefix() {
   #expect(VerticalDrag.ordinalPrefix(before: NSRange(location: 6, length: 1), in: source) == nil)
   #expect(VerticalDrag.ordinalPrefix(before: NSRange(location: 0, length: 1), in: source) == nil)
 }
+
+/// The smaller columns are stored between the second and third body columns.
+private let interleavedNotes = """
+  BT /V 14 Tf 1 0 0 1 300 540 Tm <\(hex(firstColumn))> Tj ET
+  BT /V 14 Tf 1 0 0 1 276 540 Tm <\(hex("日付は"))> Tj ET
+  BT /H 14 Tf 0.5 0 0 1 269 485 Tm <\(hex("10"))> Tj ET
+  BT /V 14 Tf 1 0 0 1 276 484 Tm <\(hex("月です" + secondColumn))> Tj ET
+  BT /V 10 Tf 1 0 0 1 300 170 Tm <\(hex("脚注の最初の列です"))> Tj ET
+  BT /V 10 Tf 1 0 0 1 282 170 Tm <\(hex("脚注の次の列です"))> Tj ET
+  BT /V 14 Tf 1 0 0 1 252 540 Tm <\(hex("本文の続きです"))> Tj ET
+  """
+
+@MainActor
+@Test("A body drag skips interleaved footnotes and keeps paired digits in order",
+      arguments: [false, true])
+func skipFootnotes(reverse: Bool) throws {
+  let document = try #require(PDFDocument(data: makePDF(content: interleavedNotes)))
+  let page = try #require(document.page(at: 0))
+  let start = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 300, y: 533))
+  let end = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 252, y: 507))
+  let full = try #require(page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)))
+  let result = try #require(VerticalDrag.repair(
+    full, from: reverse ? end : start, to: reverse ? start : end))
+  #expect(result.text == firstColumn + "日付は10月です" + secondColumn + "本文の")
+  #expect(result.selection.string?.contains("脚注") == false)
+  let rects = try #require(result.passages[0]?.columns)
+  #expect(rects.count == 3)
+  #expect(rects.allSatisfy { $0.minY > 180 })
+  #expect(VerticalDrag.repair(result.selection, from: start, to: end) == nil)
+}
+
+@MainActor
+@Test("An intentional drag inside a footnote or into it keeps PDFKit's selection")
+func selectNotes() throws {
+  let document = try #require(PDFDocument(data: makePDF(content: interleavedNotes)))
+  let page = try #require(document.page(at: 0))
+  for y in [165.0, 533.0] {
+    let start = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 300, y: y))
+    let end = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 282, y: 130))
+    let selection = try #require(page.selection(from: start.point, to: end.point))
+    #expect(selection.string?.contains("脚注") == true)
+    #expect(VerticalDrag.repair(selection, from: start, to: end) == nil)
+  }
+}
+
+@MainActor
+@Test("A diagonal selection is hidden even without a page overlay")
+func noOverlaySelection() async throws {
+  let (view, window, _) = try await show(makePDF(content: twoColumns))
+  defer { window.close() }
+  view.pageOverlayViewProvider = nil
+  let document = try #require(PDFDocument(data: makePDF(content: watermarkedColumns)))
+  view.document = document
+  let page = try #require(document.page(at: 0))
+  try await wait(0.25)
+  view.currentSelection = page.selection(for: NSRange(location: 0, length: page.numberOfCharacters))
+  try await wait(0.3)
+  let layers = TiltedText.selectionLayers(in: try #require(view.layer))
+  #expect(layers.contains { TiltedText.isTilted($0) && $0.isHidden })
+  #expect(layers.filter { !$0.isHidden }.count == 2)
+}
+
+@MainActor
+@Test("Scaled or skewed selection layers can be diagonal at low zoom")
+func tiltedLayerAtLowZoom() {
+  let layer = CALayer()
+  layer.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
+  #expect(!TiltedText.isTilted(layer))
+  layer.transform = CATransform3DMakeAffineTransform(
+    CGAffineTransform(scaleX: 0.1, y: 0.1).rotated(by: 0.05))
+  #expect(TiltedText.isTilted(layer))
+  layer.transform = CATransform3DMakeAffineTransform(
+    CGAffineTransform(a: 1, b: 0, c: 0.2, d: 1, tx: 0, ty: 0))
+  #expect(TiltedText.isTilted(layer))
+}
+
+@MainActor
+@Test("Highlighting body columns never saves the lower notes, even from the gutter",
+      arguments: [252.0, 263.0, 220.0])
+func highlightBodyOnly(endX: Double) async throws {
+  let (view, window, page) = try await show(makePDF(content: interleavedNotes))
+  defer { window.close() }
+  view.interactionMode = .highlighter
+  view.highlighterFollowsText = true
+  var strokes: [InkStroke] = []
+  view.onStrokeFinished = { strokes.append($0) }
+  view.currentSelection = page.selection(for: NSRange(location: 0, length: page.numberOfCharacters))
+  view.completeTextSelection(
+    from: .init(page: page, point: CGPoint(x: 300, y: 533)),
+    to: .init(page: page, point: CGPoint(x: endX, y: 507)), highlight: true)
+  let stroke = try #require(strokes.first)
+  #expect(strokes.count == 1)
+  let lines = try #require(stroke.textLines)
+  #expect(!lines.isEmpty && lines.allSatisfy { $0.y > 180 })
+  let quote = try #require(stroke.text)
+  #expect(!quote.contains("脚注"))
+  #expect(quote.contains("月です"))
+  if endX >= 252 {
+    #expect(quote == firstColumn + "日付は10月です" + secondColumn + "本文の")
+    #expect(lines.count == 3)
+  }
+  #expect(view.currentSelection == nil)
+}
+
+@MainActor
+@Test("Preview hides note rows only during a body drag")
+func bodyPreviewLayers() async throws {
+  let (view, window, page) = try await show(makePDF(content: interleavedNotes))
+  defer { window.close() }
+  view.currentSelection = page.selection(for: NSRange(location: 0, length: page.numberOfCharacters))
+  try await wait(0.3)
+  let overlay = try #require(view.pdfView(view, overlayViewFor: page))
+  let container = try #require(overlay.superview?.layer)
+  let root = try #require(view.layer)
+  let area = try #require(VerticalDrag.Regions(page)?.noteArea)
+  let layers = TiltedText.selectionLayers(in: root)
+  TiltedText.hideSelection(in: root, excluding: [ObjectIdentifier(container): area])
+  #expect(layers.filter(\.isHidden).count == 2)
+  #expect(layers.filter { !$0.isHidden }.allSatisfy { $0.frame.minY > 180 })
+  TiltedText.hideSelection(in: root)
+  #expect(!layers.contains { $0.isHidden })
+}

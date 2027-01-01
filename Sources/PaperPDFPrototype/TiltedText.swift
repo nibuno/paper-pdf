@@ -34,6 +34,15 @@ enum TiltedText {
   /// Whether a line runs neither across nor down the page, judged by where its
   /// first and last characters are.
   private static func isTilted(_ line: PDFSelection, on page: PDFPage) -> Bool {
+    // Some invisible, rotated text is split into overlapping runs. PDFKit
+    // can give every glyph the same page-sized box, or put both ends off
+    // the same edge, so comparing the endpoints alone misses these runs.
+    let box = line.bounds(for: page)
+    let crop = page.bounds(for: .cropBox)
+    if box.isEmpty || !box.intersects(crop) { return true }
+    if box.width > crop.width * 0.3 && box.height > crop.height * 0.3 &&
+      !crop.contains(box) { return true }
+
     let rangeCount = line.numberOfTextRanges(on: page)
     guard rangeCount > 0 else { return false }
     let first = line.range(at: 0, on: page)
@@ -47,16 +56,29 @@ enum TiltedText {
   }
 
   private static func characterBox(at index: Int, on page: PDFPage) -> CGRect? {
-    page.selection(for: NSRange(location: index, length: 1))?.bounds(for: page)
+    guard let box = page.selection(for: NSRange(location: index, length: 1))?.bounds(for: page),
+      !box.isEmpty else { return nil }
+    return box
   }
 
   /// Hides the selection colour of diagonal lines. PDFKit colours each line
   /// with its own layer, and turns the layer to match the line.
   /// Called before each screen update; does nothing when nothing has changed.
-  static func hideSelection(in pageLayer: CALayer) {
+  static func hideSelection(in pageLayer: CALayer, excluding areas: [ObjectIdentifier: CGRect] = [:]) {
     for layer in selectionLayers(in: pageLayer) {
       // PDFKit may reuse a layer for another line while dragging.
-      let hides = isTilted(layer)
+      var hides = isTilted(layer)
+      if !hides && !areas.isEmpty {
+        var ancestor = layer.superlayer
+        while let parent = ancestor {
+          if let area = areas[ObjectIdentifier(parent)] {
+            let box = layer.convert(layer.bounds, to: parent)
+            hides = box.maxY <= area.maxY && box.maxX >= area.minX && box.minX <= area.maxX
+            break
+          }
+          ancestor = parent.superlayer
+        }
+      }
       guard hides != (layer.name == hiddenName) || (hides && !layer.isHidden) else { continue }
       CATransaction.begin()
       CATransaction.setDisableActions(true)
@@ -76,6 +98,11 @@ enum TiltedText {
   /// Whether a layer is turned by anything but a multiple of 90 degrees.
   static func isTilted(_ layer: CALayer) -> Bool {
     let transform = layer.transform
-    return abs(transform.m11) > 0.01 && abs(transform.m12) > 0.01
+    // Compare components relative to scale, including a skewed second
+    // axis. Quarter-turns have only rounding noise on one component.
+    func oblique(_ x: CGFloat, _ y: CGFloat) -> Bool {
+      min(abs(x), abs(y)) > max(abs(x), abs(y)) * 0.001
+    }
+    return oblique(transform.m11, transform.m12) || oblique(transform.m21, transform.m22)
   }
 }
