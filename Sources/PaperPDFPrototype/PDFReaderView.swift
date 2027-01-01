@@ -204,6 +204,7 @@ struct PDFReaderView: NSViewRepresentable {
     }
 
     @objc private func selectionDidChange(_ notification: Notification) {
+      view?.filterSelectionLayers()
       model.updateSelection(view?.readingSelectionText)
     }
 
@@ -445,6 +446,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
 
   private var dragStart: VerticalDrag.Endpoint?
   private var repairedDrag: VerticalDrag?
+  private var dragRegions: [ObjectIdentifier: VerticalDrag.Regions] = [:]
+  private var measuredPages: Set<ObjectIdentifier> = []
   private var gestureID = 0
   private var didFinishTextDrag = false
   private var isSelectingTextToHighlight = false
@@ -492,18 +495,52 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     screenUpdateObserver = observer
   }
 
+  // PDFKit can install selection layers before attaching the page overlay,
+  // particularly in the tracking loop or when crossing into a new page.
+  fileprivate func filterSelectionLayers() {
+    guard let layer else { return }
+    var exclusions = [ObjectIdentifier: CGRect]()
+    if let start = dragStart, let window, let selection = currentSelection,
+      let event = NSApp.currentEvent, event.window === window,
+      event.type == .leftMouseDragged || event.type == .leftMouseUp
+    {
+      let point = convert(event.locationInWindow, from: nil)
+      if let end = page(for: point, nearest: false), selection.pages.count <= 2 {
+        for page in [start.page, end] {
+          let key = ObjectIdentifier(page)
+          if measuredPages.insert(key).inserted {
+            dragRegions[key] = VerticalDrag.Regions(page)
+          }
+        }
+        let inNotes = dragRegions[ObjectIdentifier(start.page)]?.noteArea?.contains(start.point) == true
+          || dragRegions[ObjectIdentifier(end)]?.noteArea?.contains(convert(point, to: end)) == true
+        if !inNotes {
+          for page in selection.pages {
+            let key = ObjectIdentifier(page)
+            guard let area = dragRegions[key]?.noteArea,
+              let pageLayer = paperOverlays[key]?.superview?.layer else { continue }
+            let crop = page.bounds(for: .cropBox)
+            exclusions[ObjectIdentifier(pageLayer)] = area.offsetBy(dx: -crop.minX, dy: -crop.minY)
+          }
+        }
+      }
+    }
+    TiltedText.hideSelection(in: layer, excluding: exclusions)
+  }
+
   private func repairVisiblePages() {
     // The initial overlay request can precede PDFKit's fit-to-view layout.
     if let paperPreviews, abs(paperPreviews.pixelsPerPoint - previewScale) > 0.0001 {
       refreshPreviews()
     }
     if let repairedDrag, !repairedDrag.matches(currentSelection) { self.repairedDrag = nil }
+    if dragStart != nil || currentSelection != nil || highlightedSelections?.isEmpty == false {
+      filterSelectionLayers()
+    }
     for overlay in paperOverlays.values {
-      guard let pageLayer = overlay.superview?.layer else { continue }
       let missing = repairedDrag?.passages[overlay.pageIndex]?.missingSelectionRects ?? []
       if overlay.missingSelectionRects != missing { overlay.missingSelectionRects = missing }
       overlay.paintPageBackground()
-      TiltedText.hideSelection(in: pageLayer)
     }
   }
 
@@ -698,6 +735,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     gestureID &+= 1
     didFinishTextDrag = false
     dragStart = nil
+    dragRegions.removeAll()
+    measuredPages.removeAll()
     repairedDrag = nil
     if event.clickCount == 1, event.modifierFlags.intersection([.shift, .option, .control]).isEmpty,
       interactionMode == .reading || (interactionMode == .highlighter && highlighterFollowsText),
@@ -772,6 +811,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   override func mouseDragged(with event: NSEvent) {
     if isSelectingTextToHighlight {
       super.mouseDragged(with: event)
+      filterSelectionLayers()
       return
     }
 
@@ -790,6 +830,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       let page = activePage
     else {
       super.mouseDragged(with: event)
+      filterSelectionLayers()
       return
     }
 
@@ -880,7 +921,10 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     guard !didFinishTextDrag else { return }
     didFinishTextDrag = true
     let start = dragStart
+    let regions = dragRegions
     dragStart = nil
+    dragRegions.removeAll()
+    measuredPages.removeAll()
     let point = convert(event.locationInWindow, from: nil)
     let end = page(for: point, nearest: false).map {
       VerticalDrag.Endpoint(page: $0, point: convert(point, to: $0))
@@ -889,19 +933,32 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     // PDFKit finishes the native selection on the next run-loop turn.
     DispatchQueue.main.async { [weak self] in
       guard let self, self.gestureID == id else { return }
-      if let start, let end, let original = self.currentSelection,
-        start.page.document === self.document,
-        start.page !== end.page || hypot(start.point.x - end.point.x, start.point.y - end.point.y) > 3,
-        let repair = VerticalDrag.repair(original, from: start, to: end)
-      {
-        self.repairedDrag = repair
-        self.currentSelection = repair.selection
-      }
+      self.completeTextSelection(from: start, to: end, highlight: highlight, cached: regions)
+    }
+  }
+
+  func completeTextSelection(
+    from start: VerticalDrag.Endpoint?, to end: VerticalDrag.Endpoint?, highlight: Bool,
+    cached: [ObjectIdentifier: VerticalDrag.Regions] = [:]
+  ) {
+    if let start, let end, let original = currentSelection,
+      start.page.document === document,
+      start.page !== end.page || hypot(start.point.x - end.point.x, start.point.y - end.point.y) > 3,
+      let repair = VerticalDrag.repair(original, from: start, to: end, cached: cached)
+    {
+      repairedDrag = repair
+      currentSelection = repair.selection
       if highlight {
-        self.highlightSelectedText(color: self.drawingColor)
-      } else {
-        self.onSelectionChanged?(self.readingSelectionText)
+        // Use the same passages for the ink and the quote even when PDFKit
+        // normalises the compound selection during the assignment above.
+        highlightSelectedText(color: drawingColor, repaired: repair)
+        return
       }
+    }
+    if highlight {
+      highlightSelectedText(color: drawingColor)
+    } else {
+      onSelectionChanged?(readingSelectionText)
     }
   }
 
@@ -1044,6 +1101,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     gestureID &+= 1
     didFinishTextDrag = false
     dragStart = nil
+    dragRegions.removeAll()
+    measuredPages.removeAll()
     repairedDrag = nil
     // The window undo manager also contains sticky-note deletion actions whose
     // target is ReaderModel. Clear the whole document history so an action from
@@ -1403,14 +1462,14 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   /// Turns the current text selection into a highlight on each page it covers.
-  private func highlightSelectedText(color: StrokeColor) {
-    guard let document, let selection = currentSelection else { return }
+  private func highlightSelectedText(color: StrokeColor, repaired: VerticalDrag? = nil) {
+    guard let document, let selection = repaired?.selection ?? currentSelection else { return }
     defer {
       clearSelection()
       onSelectionChanged?(nil)
     }
 
-    let repair = activeRepair
+    let repair = repaired ?? activeRepair
     for page in selection.pages {
       let pageIndex = document.index(for: page)
       let passage = repair?.passages[pageIndex]
