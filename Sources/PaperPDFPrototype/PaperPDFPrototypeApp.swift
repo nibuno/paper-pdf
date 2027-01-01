@@ -36,7 +36,16 @@ struct NavigatorCommandContextKey: FocusedValueKey {
   typealias Value = NavigatorCommandContext
 }
 
+struct HighlightSelectionActionKey: FocusedValueKey {
+  typealias Value = () -> Void
+}
+
 extension FocusedValues {
+  var highlightSelectionAction: (() -> Void)? {
+    get { self[HighlightSelectionActionKey.self] }
+    set { self[HighlightSelectionActionKey.self] = newValue }
+  }
+
   var navigatorCommandContext: NavigatorCommandContext? {
     get { self[NavigatorCommandContextKey.self] }
     set { self[NavigatorCommandContextKey.self] = newValue }
@@ -63,6 +72,7 @@ struct ReaderCommands: Commands {
   @FocusedValue(\.recentPDFCommandContext) private var recentPDFs
   @FocusedValue(\.zoomCommandContext) private var zoom
   @FocusedValue(\.navigatorCommandContext) private var navigator
+  @FocusedValue(\.highlightSelectionAction) private var highlightSelection
   @Binding var showsNotesPanel: Bool
 
   var body: some Commands {
@@ -95,6 +105,12 @@ struct ReaderCommands: Commands {
     }
 
     CommandGroup(after: .textEditing) {
+      Button("選択部分に蛍光ペンを引く") {
+        highlightSelection?()
+      }
+      .keyboardShortcut("h", modifiers: [.command, .shift])
+      .disabled(highlightSelection == nil)
+
       Button("PDF内を検索") {
         navigator?.showSearch()
       }

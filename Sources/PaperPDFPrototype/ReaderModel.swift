@@ -94,6 +94,23 @@ enum ReadingLayout: String, CaseIterable, Identifiable {
   }
 }
 
+extension PDFDocument {
+  /// The reading direction the PDF itself declares. Many vertically set books
+  /// leave it out, so the text is judged as well.
+  var readsRightToLeft: Bool {
+    guard let catalog = documentRef?.catalog else { return false }
+    var preferences: CGPDFDictionaryRef?
+    guard CGPDFDictionaryGetDictionary(catalog, "ViewerPreferences", &preferences),
+      let preferences
+    else { return false }
+    var direction: UnsafePointer<CChar>?
+    guard CGPDFDictionaryGetName(preferences, "Direction", &direction),
+      let direction
+    else { return false }
+    return String(cString: direction) == "R2L"
+  }
+}
+
 struct PDFPermissionSummary {
   var isEncrypted = false
   var isLocked = false
@@ -145,6 +162,9 @@ final class ReaderModel: ObservableObject {
       }
     }
   }
+  /// Whether the open book is bound on the right, as vertically set Japanese
+  /// books are, so its pages run from right to left.
+  @Published private(set) var bindsOnRight = false
   @Published private(set) var zoomScaleFactor: CGFloat = 1
   @Published private(set) var statusMessage: String? {
     didSet { statusDismissalTask?.cancel() }
@@ -159,6 +179,7 @@ final class ReaderModel: ObservableObject {
   private var restoreTargetPageIndex: Int?
   private var visitTracker = PageVisitTracker()
   private var visitCountTask: Task<Void, Never>?
+  private var bindingDetectionTask: Task<Void, Never>?
   private var statusDismissalTask: Task<Void, Never>?
   private var commandLineDocumentOpenWasChecked = false
   private var securityScopedURL: URL?
@@ -167,6 +188,7 @@ final class ReaderModel: ObservableObject {
     .pencil: .graphite,
     .pen: StrokeColor(red: 0.08, green: 0.28, blue: 0.72),
   ]
+  private var highlightSelectionAction: (() -> Void)?
   private var zoomInAction: (() -> Void)?
   private var zoomOutAction: (() -> Void)?
   private var fitToViewAction: (() -> Void)?
@@ -230,6 +252,9 @@ final class ReaderModel: ObservableObject {
         max(loadedDocument.pageCount - 1, 0)
       )
 
+      let declaresRightToLeft = loadedDocument.readsRightToLeft
+      bindsOnRight = loadedSidecar.bindsOnRight
+        ?? (declaresRightToLeft || loadedSidecar.hasVerticalText == true)
       documentURL = url
       search.prepare(url: url, pageCount: loadedDocument.pageCount)
       outline = DocumentOutline(loadedDocument)
@@ -253,6 +278,13 @@ final class ReaderModel: ObservableObject {
       sidecar?.updatedAt = Date()
       saveSidecar()
 
+      bindingDetectionTask?.cancel()
+      if loadedSidecar.bindsOnRight == nil, !declaresRightToLeft,
+        loadedSidecar.hasVerticalText == nil
+      {
+        detectBinding(of: loadedDocument, at: url)
+      }
+
       rememberSuccessfulOpen(url)
       return true
     } catch {
@@ -274,6 +306,19 @@ final class ReaderModel: ObservableObject {
     zoomOutAction = zoomOut
     fitToViewAction = fitToView
     setZoomAction = setZoom
+  }
+
+  func configureSelectionHighlighting(_ highlight: @escaping () -> Void) {
+    highlightSelectionAction = highlight
+  }
+
+  /// Highlights the selected text in the highlighter's current colour.
+  func highlightSelection() {
+    guard !selectedText.isEmpty else {
+      showActionResult("蛍光ペンを引く文字を選んでください")
+      return
+    }
+    highlightSelectionAction?()
   }
 
   func configurePageNavigation(_ goToPage: @escaping (Int) -> Void) {
@@ -413,6 +458,36 @@ final class ReaderModel: ObservableObject {
     }
     sidecar?.pageVisits = pageVisits
     sidecar?.updatedAt = Date()
+    saveSidecar()
+  }
+
+  /// Judges the binding side from the text, once per book.
+  private func detectBinding(of openedDocument: PDFDocument, at url: URL) {
+    bindingDetectionTask = Task { [weak self] in
+      let detection = Task.detached(priority: .userInitiated) {
+        VerticalTextDetector.isVertical(pdfAt: url)
+      }
+      let result = await withTaskCancellationHandler {
+        await detection.value
+      } onCancel: {
+        detection.cancel()
+      }
+      guard let result, !Task.isCancelled, let self, self.document === openedDocument else {
+        return
+      }
+      self.sidecar?.hasVerticalText = result
+      // The reader may have chosen a side while the text was being judged.
+      if self.sidecar?.bindsOnRight == nil {
+        self.bindsOnRight = result
+      }
+      self.saveSidecar()
+    }
+  }
+
+  func setBindsOnRight(_ newValue: Bool) {
+    guard bindsOnRight != newValue else { return }
+    bindsOnRight = newValue
+    sidecar?.bindsOnRight = newValue
     saveSidecar()
   }
 

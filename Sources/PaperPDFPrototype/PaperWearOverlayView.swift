@@ -12,20 +12,26 @@ final class PaperWearOverlayView: NSView {
   let pageIndex: Int
 
   private var visitCount: Int
-  private var gutterEdge: PaperEdge?
+  /// The binding side of this page, whether or not the gutter is drawn.
+  private var bindingEdge: PaperEdge
+  private var showsGutter: Bool
   private var stickyMarkers: [StickyMarker]
   private var preview: CGImage?
-  private weak var previewLayer: CALayer?
+  var missingSelectionRects: [CGRect] = [] {
+    didSet { if oldValue != missingSelectionRects { needsDisplay = true } }
+  }
 
   init(
     pageIndex: Int,
     visitCount: Int,
-    gutterEdge: PaperEdge?,
+    bindingEdge: PaperEdge,
+    showsGutter: Bool,
     stickyMarkers: [StickyMarker]
   ) {
     self.pageIndex = pageIndex
     self.visitCount = visitCount
-    self.gutterEdge = gutterEdge
+    self.bindingEdge = bindingEdge
+    self.showsGutter = showsGutter
     self.stickyMarkers = stickyMarkers
     super.init(frame: .zero)
   }
@@ -57,39 +63,37 @@ final class PaperWearOverlayView: NSView {
     paintPageBackground()
   }
 
-  /// Until PDFKit has drawn a page, it shows a white sheet and a white
-  /// low-resolution preview, which flash when turning pages. Paint the sheet
-  /// as paper, and swap the preview for one on paper, or hide it until that
-  /// is ready. If PDFKit's private layer layout changes, this does nothing
-  /// and the flash returns.
-  private func paintPageBackground() {
-    guard let sublayers = superview?.layer?.sublayers else { return }
+  /// Until PDFKit has drawn a page, two plain layers behind the drawing show
+  /// through: a white sheet, and in front of it a white low-resolution preview
+  /// that starts out blank. Both flash when turning pages. Paint them as paper
+  /// and show our own preview on paper as soon as it is ready; PDFKit's is
+  /// hidden until then. If PDFKit's private layer layout changes, this does
+  /// nothing and the flash returns.
+  ///
+  /// PDFKit adds the preview at its own pace, so `PencilPDFView` also calls
+  /// this just before each screen update. It must change nothing when there is
+  /// nothing to fix, or it would trigger another update.
+  func paintPageBackground() {
+    let sheets = (superview?.layer?.sublayers ?? []).filter { sublayer in
+      type(of: sublayer) == CALayer.self && sublayer.backgroundColor != nil
+    }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
 
-    if let sheet = sublayers.first,
-      type(of: sheet) == CALayer.self,
-      let color = sheet.backgroundColor,
-      color != PaperPalette.paper
-    {
+    for sheet in sheets where sheet.backgroundColor != PaperPalette.paper {
       sheet.backgroundColor = PaperPalette.paper
     }
 
+    guard let previewLayer = sheets.dropFirst().first else { return }
     // PDFKit may put its own preview back, for example after zooming.
-    if previewLayer == nil || previewLayer?.contents is NSImage {
-      previewLayer = sublayers.first { sublayer in
-        type(of: sublayer) == CALayer.self && sublayer.contents is NSImage
-      }
-    }
-    guard let previewLayer else { return }
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    if let preview {
+    let showsPDFKitPreview = previewLayer.contents is NSImage
+    if let preview, showsPDFKitPreview || previewLayer.contents == nil {
       previewLayer.contents = preview
-      previewLayer.backgroundColor = PaperPalette.paper
       previewLayer.isHidden = false
-    } else {
+    } else if preview == nil, showsPDFKitPreview, !previewLayer.isHidden {
       previewLayer.isHidden = true
     }
-    CATransaction.commit()
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
@@ -104,9 +108,10 @@ final class PaperWearOverlayView: NSView {
     needsDisplay = true
   }
 
-  func update(gutterEdge: PaperEdge?) {
-    guard self.gutterEdge != gutterEdge else { return }
-    self.gutterEdge = gutterEdge
+  func update(bindingEdge: PaperEdge, showsGutter: Bool) {
+    guard self.bindingEdge != bindingEdge || self.showsGutter != showsGutter else { return }
+    self.bindingEdge = bindingEdge
+    self.showsGutter = showsGutter
     needsDisplay = true
   }
 
@@ -117,9 +122,10 @@ final class PaperWearOverlayView: NSView {
   }
 
   /// The binding side of a page shown in a book-style spread, where PDFKit puts
-  /// the first page alone on the right.
-  static func gutterEdge(forPageAt pageIndex: Int) -> PaperEdge {
-    pageIndex.isMultiple(of: 2) ? .left : .right
+  /// the first page alone: on the right normally, on the left in a book bound
+  /// on the right.
+  static func bindingEdge(forPageAt pageIndex: Int, bindsOnRight: Bool) -> PaperEdge {
+    pageIndex.isMultiple(of: 2) != bindsOnRight ? .left : .right
   }
 
   override func draw(_ dirtyRect: NSRect) {
@@ -133,11 +139,20 @@ final class PaperWearOverlayView: NSView {
     context.clip(to: bounds)
     drawGutterShade(in: context)
     drawHandling(in: context)
+    // PDFKit places the native highlight for these glyphs outside the page.
+    if !missingSelectionRects.isEmpty {
+      context.setFillColor(NSColor.selectedTextBackgroundColor.withAlphaComponent(0.65).cgColor)
+      for rect in missingSelectionRects {
+        context.fill(CGRect(x: bounds.minX + rect.minX * bounds.width,
+                            y: bounds.minY + rect.minY * bounds.height,
+                            width: rect.width * bounds.width, height: rect.height * bounds.height))
+      }
+    }
     drawStickyMarkers(in: context)
   }
 
   private func drawGutterShade(in context: CGContext) {
-    guard let gutterEdge else { return }
+    guard showsGutter else { return }
     let depth = bounds.width * 0.07
     guard let gradient = CGGradient(
       colorsSpace: CGColorSpaceCreateDeviceRGB(),
@@ -149,8 +164,8 @@ final class PaperWearOverlayView: NSView {
       locations: [0, 0.35, 1]
     ) else { return }
 
-    let edgeX = gutterEdge == .left ? bounds.minX : bounds.maxX
-    let innerX = gutterEdge == .left ? edgeX + depth : edgeX - depth
+    let edgeX = bindingEdge == .left ? bounds.minX : bounds.maxX
+    let innerX = bindingEdge == .left ? edgeX + depth : edgeX - depth
     context.drawLinearGradient(
       gradient,
       start: CGPoint(x: edgeX, y: bounds.midY),
@@ -164,7 +179,7 @@ final class PaperWearOverlayView: NSView {
     guard alpha > 0 else { return }
 
     // Thumbs touch the outer bottom corner when turning a page.
-    let outerIsRight = PaperWearOverlayView.gutterEdge(forPageAt: pageIndex) == .left
+    let outerIsRight = bindingEdge == .left
     let corner = CGPoint(x: outerIsRight ? bounds.maxX : bounds.minX, y: bounds.minY)
     let radius = min(bounds.width, bounds.height) * 0.42
     guard let gradient = CGGradient(
