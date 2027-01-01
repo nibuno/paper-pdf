@@ -33,6 +33,9 @@ final class PaperPage: PDFPage {
 
     let pageBounds = bounds(for: box)
     context.saveGState()
+    // PDFPage.draw applies the box origin and rotation to the PDF itself.
+    // Map the paper overlay into that same space independently.
+    context.concatenate(transform(for: box))
     context.clip(to: pageBounds)
     context.setBlendMode(.lighten)
     context.setFillColor(PaperPalette.ink)
@@ -91,7 +94,7 @@ enum PaperRenderer {
     context.setFillColor(.white)
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     context.scaleBy(x: scale, y: scale)
-    page.transform(context, for: .cropBox)
+    // PDFPage.draw already handles the crop box and page rotation.
     page.draw(with: .cropBox, to: context)
     return context.makeImage()
   }

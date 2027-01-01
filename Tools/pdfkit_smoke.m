@@ -11,6 +11,24 @@ static BOOL containsJapanese(NSString *text) {
     return [text rangeOfCharacterFromSet:japanese].location != NSNotFound;
 }
 
+static CGFloat pageMinX(PDFView *view, NSUInteger index) {
+    PDFPage *page = [view.document pageAtIndex:index];
+    return NSMinX([view convertRect:[page boundsForBox:view.displayBox] fromPage:page]);
+}
+
+/// In a spread, pages 2 and 3 must swap sides when the book is bound on the right.
+static BOOL spreadPlacesPages(PDFView *view, BOOL rightToLeft) {
+    view.displayMode = kPDFDisplayTwoUp;
+    view.displaysAsBook = YES;
+    view.displaysRTL = rightToLeft;
+    [view goToPage:[view.document pageAtIndex:1]];
+    [view layoutDocumentView];
+    CGFloat second = pageMinX(view, 1);
+    CGFloat third = pageMinX(view, 2);
+    printf("spread_rtl=%s page2_x=%.0f page3_x=%.0f\n", yesNo(rightToLeft).UTF8String, second, third);
+    return rightToLeft ? second > third : second < third;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc != 3) {
@@ -75,6 +93,9 @@ int main(int argc, const char *argv[]) {
         view.autoScales = YES;
         BOOL viewAcceptedDocument = view.document == document;
 
+        BOOL spreadsCorrect = document.pageCount < 3
+            || (spreadPlacesPages(view, NO) && spreadPlacesPages(view, YES));
+
         printf("pages=%ld\n", (long)document.pageCount);
         printf("encrypted=%s\n", yesNo(document.isEncrypted).UTF8String);
         printf("locked=%s\n", yesNo(document.isLocked).UTF8String);
@@ -85,11 +106,12 @@ int main(int argc, const char *argv[]) {
         printf("contains_japanese_text=%s\n", yesNo(foundJapanese).UTF8String);
         printf("in_memory_ink_annotation=%s\n", document.allowsCommenting ? yesNo(annotationAdded).UTF8String : "skipped_permission_denied");
         printf("pdfview_loaded=%s\n", yesNo(viewAcceptedDocument).UTF8String);
+        printf("spread_order=%s\n", document.pageCount < 3 ? "skipped_too_few_pages" : yesNo(spreadsCorrect).UTF8String);
         printf("sidecar_written=%s\n", yesNo(sidecarWritten).UTF8String);
         printf("source_pdf_unchanged=%s\n", yesNo(sourceUnchanged).UTF8String);
 
         BOOL annotationCheckPassed = !document.allowsCommenting || annotationAdded;
-        BOOL success = extractedText && annotationCheckPassed && viewAcceptedDocument && sidecarWritten && sourceUnchanged;
+        BOOL success = extractedText && annotationCheckPassed && viewAcceptedDocument && spreadsCorrect && sidecarWritten && sourceUnchanged;
         return success ? 0 : 1;
     }
 }

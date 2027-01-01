@@ -114,15 +114,7 @@ struct ContentView: View {
         .accessibilityLabel("やり直す")
         .help("取り消した操作を1つ先へ進めます（Shift-Command-Z）")
 
-        Picker("表示", selection: $model.readingLayout) {
-          ForEach(ReadingLayout.allCases) { layout in
-            Text(layout.label).tag(layout)
-          }
-        }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .fixedSize()
-        .help("連続スクロール、1ページ送り、見開きを切り替えます")
+        layoutMenu
 
         zoomMenu
 
@@ -747,6 +739,31 @@ struct ContentView: View {
       zoomOut: { model.zoomOut() },
       fitToView: { model.fitToView() }
     )
+  }
+
+  private var layoutMenu: some View {
+    Menu {
+      Picker("表示", selection: $model.readingLayout) {
+        ForEach(ReadingLayout.allCases) { layout in
+          Text(layout.label).tag(layout)
+        }
+      }
+      .pickerStyle(.inline)
+      .labelsHidden()
+      Divider()
+      Toggle(
+        "右綴じ（縦書きの本）",
+        isOn: Binding(
+          get: { model.bindsOnRight },
+          set: { model.setBindsOnRight($0) }
+        )
+      )
+    } label: {
+      Text(model.readingLayout.label)
+    }
+    .fixedSize()
+    .accessibilityLabel("表示、\(model.readingLayout.label)")
+    .help("連続スクロール、1ページ送り、見開きと、本の綴じ方を切り替えます")
   }
 
   private var zoomMenu: some View {
