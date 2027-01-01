@@ -202,7 +202,7 @@ struct PDFReaderView: NSViewRepresentable {
     }
 
     @objc private func selectionDidChange(_ notification: Notification) {
-      model.updateSelection(view?.currentSelection?.string)
+      model.updateSelection(view?.readingSelectionText)
     }
 
     @objc private func scaleDidChange(_ notification: Notification) {
@@ -348,6 +348,10 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   var isApplyingRepresentableUpdate = false
   var isApplyingPreferredLayoutAnchor = false
 
+  private var dragStart: VerticalDrag.Endpoint?
+  private var repairedDrag: VerticalDrag?
+  private var gestureID = 0
+  private var didFinishTextDrag = false
   private var isSelectingTextToHighlight = false
   private var activePage: PDFPage?
   private var activePageIndex: Int?
@@ -390,8 +394,11 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   private func repairVisiblePages() {
+    if let repairedDrag, !repairedDrag.matches(currentSelection) { self.repairedDrag = nil }
     for overlay in paperOverlays.values {
       guard let pageLayer = overlay.superview?.layer else { continue }
+      let missing = repairedDrag?.passages[overlay.pageIndex]?.missingSelectionRects ?? []
+      if overlay.missingSelectionRects != missing { overlay.missingSelectionRects = missing }
       overlay.paintPageBackground()
       TiltedText.hideSelection(in: pageLayer)
     }
@@ -580,6 +587,16 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   override func mouseDown(with event: NSEvent) {
     let viewPoint = convert(event.locationInWindow, from: nil)
     let pointedPage = page(for: viewPoint, nearest: false)
+    gestureID &+= 1
+    didFinishTextDrag = false
+    dragStart = nil
+    repairedDrag = nil
+    if event.clickCount == 1, event.modifierFlags.intersection([.shift, .option, .control]).isEmpty,
+      interactionMode == .reading || (interactionMode == .highlighter && highlighterFollowsText),
+      let pointedPage
+    {
+      dragStart = .init(page: pointedPage, point: convert(viewPoint, to: pointedPage))
+    }
 
     // Clicking a note's marker selects it, instead of placing another note.
     if interactionMode == .reading || interactionMode == .stickyNote,
@@ -597,7 +614,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       if interactionMode == .reading {
         onStickyNoteSelected?(nil)
       }
-      super.mouseDown(with: event)
+      trackSelection(event)
       return
     }
     guard document.allowsCommenting else {
@@ -610,7 +627,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     // Select text the usual way; the highlight follows the selection on mouse-up.
     if interactionMode == .highlighter, highlighterFollowsText {
       isSelectingTextToHighlight = true
-      super.mouseDown(with: event)
+      trackSelection(event)
       return
     }
 
@@ -633,6 +650,15 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     activePage = page
     activePageIndex = document.index(for: page)
     activePoints = [convert(viewPoint, to: page)]
+  }
+
+  private func trackSelection(_ event: NSEvent) {
+    super.mouseDown(with: event)
+    // PDFKit can run a nested tracking loop and consume mouseUp itself.
+    if dragStart != nil, let up = NSApp.currentEvent, up.type == .leftMouseUp, up.window === window {
+      finishTextDrag(up, highlight: isSelectingTextToHighlight)
+      isSelectingTextToHighlight = false
+    }
   }
 
   override func mouseDragged(with event: NSEvent) {
@@ -675,11 +701,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     if isSelectingTextToHighlight {
       isSelectingTextToHighlight = false
       super.mouseUp(with: event)
-      // PDFKit finishes the selection after mouse-up, as for plain reading.
-      DispatchQueue.main.async { [weak self] in
-        guard let self else { return }
-        self.highlightSelectedText(color: self.drawingColor)
-      }
+      finishTextDrag(event, highlight: true)
       return
     }
 
@@ -697,7 +719,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       let pageIndex = activePageIndex
     else {
       super.mouseUp(with: event)
-      publishSelectionAfterPDFKitFinishes()
+      finishTextDrag(event, highlight: false)
       return
     }
 
@@ -725,10 +747,53 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     transientAnnotation = nil
   }
 
-  private func publishSelectionAfterPDFKitFinishes() {
+  private var activeRepair: VerticalDrag? {
+    guard let repairedDrag, repairedDrag.matches(currentSelection) else { return nil }
+    return repairedDrag
+  }
+
+  var readingSelectionText: String? {
+    activeRepair?.text ?? currentSelection?.string
+  }
+
+  // PDFKit normalises a compound selection into file order. Keep visual
+  // order for plain-text copying, notes and saved highlights.
+  override func copy(_ sender: Any?) {
+    guard let repair = activeRepair else {
+      super.copy(sender)
+      return
+    }
+    guard document?.allowsCopying == true else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(repair.text, forType: .string)
+  }
+
+  private func finishTextDrag(_ event: NSEvent, highlight: Bool) {
+    guard !didFinishTextDrag else { return }
+    didFinishTextDrag = true
+    let start = dragStart
+    dragStart = nil
+    let point = convert(event.locationInWindow, from: nil)
+    let end = page(for: point, nearest: false).map {
+      VerticalDrag.Endpoint(page: $0, point: convert(point, to: $0))
+    }
+    let id = gestureID
+    // PDFKit finishes the native selection on the next run-loop turn.
     DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
-      self.onSelectionChanged?(self.currentSelection?.string)
+      guard let self, self.gestureID == id else { return }
+      if let start, let end, let original = self.currentSelection,
+        start.page.document === self.document,
+        start.page !== end.page || hypot(start.point.x - end.point.x, start.point.y - end.point.y) > 3,
+        let repair = VerticalDrag.repair(original, from: start, to: end)
+      {
+        self.repairedDrag = repair
+        self.currentSelection = repair.selection
+      }
+      if highlight {
+        self.highlightSelectedText(color: self.drawingColor)
+      } else {
+        self.onSelectionChanged?(self.readingSelectionText)
+      }
     }
   }
 
@@ -767,6 +832,10 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   func prepareForDocumentChange() {
+    gestureID &+= 1
+    didFinishTextDrag = false
+    dragStart = nil
+    repairedDrag = nil
     // The window undo manager also contains sticky-note deletion actions whose
     // target is ReaderModel. Clear the whole document history so an action from
     // the previous PDF can never mutate the newly opened sidecar.
@@ -1132,15 +1201,18 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       onSelectionChanged?(nil)
     }
 
+    let repair = activeRepair
     for page in selection.pages {
       let pageIndex = document.index(for: page)
-      let pageLines = TiltedText.uprightLines(of: selection, on: page)
-      let rects = pageLines
-        .map { $0.bounds(for: page).insetBy(dx: -0.5, dy: -1) }
+      let passage = repair?.passages[pageIndex]
+      let pageLines = passage == nil ? TiltedText.uprightLines(of: selection, on: page) : []
+      let rects = (passage?.columns ?? pageLines.map { $0.bounds(for: page) })
+        .map { $0.insetBy(dx: -0.5, dy: -1) }
         .filter { $0.width > 1 && $0.height > 1 }
       guard pageIndex >= 0, !rects.isEmpty else { continue }
 
-      let text = document.allowsCopying ? TextPassage.joining(lines: pageLines.compactMap(\.string)) : nil
+      let text = document.allowsCopying
+        ? (passage?.text ?? TextPassage.joining(lines: pageLines.compactMap(\.string))) : nil
       let stroke = InkStroke(
         pageIndex: pageIndex,
         points: [],

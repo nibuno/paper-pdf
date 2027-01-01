@@ -17,6 +17,9 @@ final class PaperWearOverlayView: NSView {
   private var showsGutter: Bool
   private var stickyMarkers: [StickyMarker]
   private var preview: CGImage?
+  var missingSelectionRects: [CGRect] = [] {
+    didSet { if oldValue != missingSelectionRects { needsDisplay = true } }
+  }
 
   init(
     pageIndex: Int,
@@ -136,6 +139,15 @@ final class PaperWearOverlayView: NSView {
     context.clip(to: bounds)
     drawGutterShade(in: context)
     drawHandling(in: context)
+    // PDFKit places the native highlight for these glyphs outside the page.
+    if !missingSelectionRects.isEmpty {
+      context.setFillColor(NSColor.selectedTextBackgroundColor.withAlphaComponent(0.65).cgColor)
+      for rect in missingSelectionRects {
+        context.fill(CGRect(x: bounds.minX + rect.minX * bounds.width,
+                            y: bounds.minY + rect.minY * bounds.height,
+                            width: rect.width * bounds.width, height: rect.height * bounds.height))
+      }
+    }
     drawStickyMarkers(in: context)
   }
 
