@@ -133,3 +133,24 @@ func columnHighlightStaysInColumn() throws {
     #expect(!isBlue(124, y))
   }
 }
+
+@MainActor
+@Test("A cover cropped away from the origin is rendered once, including rotation",
+      arguments: [0, 90, 180, 270])
+func croppedCover(rotation: Int) throws {
+  let document = try #require(PDFDocument(data: makePDF(
+    content: "0 0 1 rg 260 260 80 80 re f")))
+  document.delegate = PaperPageFactory.shared
+  let page = try #require(document.page(at: 0))
+  page.setBounds(CGRect(x: 240, y: 200, width: 120, height: 200), for: .cropBox)
+  page.rotation = rotation
+  let other = try #require(PDFDocument(data: makePDF(content: twoColumns)))
+  document.insert(try #require(other.page(at: 0)), at: 1)
+  #expect(PDFCover.page(of: document) === page)
+  let image = try #require(PaperRenderer.image(of: page, pixelHeight: 240))
+  let bitmap = NSBitmapImageRep(cgImage: image)
+  let center = try #require(bitmap.colorAt(x: image.width / 2, y: image.height / 2))
+  #expect(center.blueComponent - center.redComponent > 0.5)
+  let corner = try #require(bitmap.colorAt(x: 5, y: 5))
+  #expect(corner.redComponent - corner.blueComponent > 0.025)
+}
