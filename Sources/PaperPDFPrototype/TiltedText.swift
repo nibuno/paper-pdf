@@ -64,16 +64,23 @@ enum TiltedText {
   /// Hides the selection colour of diagonal lines. PDFKit colours each line
   /// with its own layer, and turns the layer to match the line.
   /// Called before each screen update; does nothing when nothing has changed.
-  static func hideSelection(in pageLayer: CALayer, excluding areas: [ObjectIdentifier: CGRect] = [:]) {
+  static func hideSelection(
+    in pageLayer: CALayer, excluding areas: [ObjectIdentifier: [CGRect]] = [:],
+    columns: [ObjectIdentifier: ClosedRange<CGFloat>] = [:]
+  ) {
     for layer in selectionLayers(in: pageLayer) {
       // PDFKit may reuse a layer for another line while dragging.
       var hides = isTilted(layer)
-      if !hides && !areas.isEmpty {
+      if !hides && (!areas.isEmpty || !columns.isEmpty) {
         var ancestor = layer.superlayer
         while let parent = ancestor {
-          if let area = areas[ObjectIdentifier(parent)] {
+          let key = ObjectIdentifier(parent)
+          if areas[key] != nil || columns[key] != nil {
             let box = layer.convert(layer.bounds, to: parent)
-            hides = box.maxY <= area.maxY && box.maxX >= area.minX && box.minX <= area.maxX
+            hides = areas[key]?.contains { area in
+              area.contains(CGPoint(x: box.midX, y: box.midY))
+            } == true
+            if let range = columns[key], !range.contains(box.midX) { hides = true }
             break
           }
           ancestor = parent.superlayer

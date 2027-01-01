@@ -380,9 +380,179 @@ func bodyPreviewLayers() async throws {
   let root = try #require(view.layer)
   let area = try #require(VerticalDrag.Regions(page)?.noteArea)
   let layers = TiltedText.selectionLayers(in: root)
-  TiltedText.hideSelection(in: root, excluding: [ObjectIdentifier(container): area])
+  TiltedText.hideSelection(in: root, excluding: [ObjectIdentifier(container): [area]])
   #expect(layers.filter(\.isHidden).count == 2)
   #expect(layers.filter { !$0.isHidden }.allSatisfy { $0.frame.minY > 180 })
   TiltedText.hideSelection(in: root)
   #expect(!layers.contains { $0.isHidden })
+}
+
+private let shortColumn = """
+  BT /V 14 Tf 1 0 0 1 324 540 Tm <\(hex(secondColumn))> Tj ET
+  BT /V 14 Tf 1 0 0 1 300 540 Tm <\(hex("短い本文です"))> Tj ET
+  BT /V 14 Tf 1 0 0 1 276 540 Tm <\(hex(firstColumn))> Tj ET
+  """
+
+@MainActor
+@Test("Gutter drift or white space after a short line does not select a neighbour",
+      arguments: [286.0, 300.0, 314.0])
+func constrainColumn(endX: Double) throws {
+  let doc = try #require(PDFDocument(data: makePDF(content: shortColumn)))
+  let page = try #require(doc.page(at: 0))
+  let full = try #require(page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)))
+  let a = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 300, y: 533))
+  let b = VerticalDrag.Endpoint(page: page, point: CGPoint(x: endX, y: 335))
+  for (start, end) in [(a, b), (b, a)] {
+    let fixed = try #require(VerticalDrag.repair(full, from: start, to: end))
+    #expect(fixed.text == "短い本文です")
+    #expect(fixed.passages[0]?.columns.count == 1)
+    #expect(fixed.selection.string?.contains("年収") == false)
+    #expect(VerticalDrag.repair(fixed.selection, from: start, to: end) == nil)
+  }
+}
+
+@MainActor
+@Test("The preview, saved ink and quote stop at the last column reached")
+func textHighlightEndsInGutter() async throws {
+  let (view, window, page) = try await show(makePDF(content: shortColumn))
+  defer { window.close() }
+  let full = try #require(page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)))
+  let a = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 324, y: 533))
+  let b = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 286, y: 335))
+  let regions = try #require(VerticalDrag.Regions(page))
+  let limits = try #require(regions.columnLimits(from: a.point, to: b.point))
+  view.currentSelection = full
+  try await wait(0.3)
+  let overlay = try #require(view.pdfView(view, overlayViewFor: page))
+  let container = try #require(overlay.superview?.layer)
+  let root = try #require(view.layer)
+  let layers = TiltedText.selectionLayers(in: root)
+  TiltedText.hideSelection(in: root, columns: [ObjectIdentifier(container): limits])
+  #expect(layers.filter(\.isHidden).count == 1)
+  TiltedText.hideSelection(in: root)
+  #expect(!layers.contains { $0.isHidden })
+  var strokes = [InkStroke]()
+  view.onStrokeFinished = { strokes.append($0) }
+  view.completeTextSelection(from: a, to: b, highlight: true)
+  let stroke = try #require(strokes.first)
+  #expect(stroke.text == secondColumn + "短い本文です")
+  #expect(stroke.textLines?.count == 2)
+  // Moving into the third column deliberately still includes it.
+  let third = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 280, y: 425))
+  let next = try #require(regions.columnLimits(from: a.point, to: third.point))
+  #expect(next.contains(276))
+  let raw = try #require(page.selection(from: a.point, to: third.point))
+  view.currentSelection = raw
+  view.completeTextSelection(from: a, to: third, highlight: true)
+  #expect(strokes.last?.text?.contains("年収") == true)
+}
+
+private let runningHead = """
+  BT /H 10 Tf 1 0 0 1 35 574 Tm <\(hex("第六章"))> Tj ET
+  BT /H 10 Tf 1 0 0 1 120 574 Tm <\(hex("上部の章名"))> Tj ET
+  """
+private let folio = "BT /H 9 Tf 1 0 0 1 320 16 Tm <\(hex("２１８"))> Tj ET"
+
+@MainActor
+@Test("A spread skips the page number and running head in either direction")
+func runningMatterOnSpread() throws {
+  let doc = try #require(PDFDocument(data: makePDF(content: twoColumns + "\n" + folio)))
+  let other = try #require(PDFDocument(data: makePDF(content: runningHead + "\n" + twoColumns)))
+  let first = try #require(doc.page(at: 0))
+  let next = try #require(other.page(at: 0))
+  doc.insert(next, at: 1)
+  let a = VerticalDrag.Endpoint(page: first, point: CGPoint(x: 276, y: 533))
+  let b = VerticalDrag.Endpoint(page: next, point: CGPoint(x: 300, y: 450))
+  let raw = PDFSelection(document: doc)
+  for page in [first, next] {
+    raw.add(try #require(page.selection(for: NSRange(location: 0, length: page.numberOfCharacters))))
+  }
+  for (start, end) in [(a, b), (b, a)] {
+    let repair = try #require(VerticalDrag.repair(raw, from: start, to: end))
+    #expect(repair.text == secondColumn + "\n" + firstColumn.prefix(7))
+    #expect(repair.passages[0]?.columns.count == 1)
+    #expect(repair.passages[1]?.columns.count == 1)
+    #expect(repair.selection.string?.contains("章") == false)
+    #expect(repair.selection.string?.contains("２") == false)
+  }
+}
+
+@MainActor
+@Test("Running matter is hidden in previews and cannot be highlighted from the menu")
+func marginPreviewAndHighlight() async throws {
+  let content = [runningHead, twoColumns, folio].joined(separator: "\n")
+  let (view, window, page) = try await show(makePDF(content: content))
+  defer { window.close() }
+  let full = try #require(page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)))
+  let regions = try #require(VerticalDrag.Regions(page))
+  view.currentSelection = full
+  try await wait(0.3)
+  let overlay = try #require(view.pdfView(view, overlayViewFor: page))
+  let container = try #require(overlay.superview?.layer)
+  let root = try #require(view.layer)
+  let layers = TiltedText.selectionLayers(in: root)
+  TiltedText.hideSelection(in: root, excluding: [ObjectIdentifier(container): regions.margins])
+  #expect(layers.filter { !$0.isHidden }.count == 2)
+  #expect(layers.contains { $0.isHidden })
+  TiltedText.hideSelection(in: root)
+  #expect(!layers.contains { $0.isHidden })
+
+  var strokes = [InkStroke]()
+  view.onStrokeFinished = { strokes.append($0) }
+  view.highlightSelection(with: .yellow)
+  #expect(strokes.first?.text == firstColumn + secondColumn)
+  #expect(strokes.first?.textLines?.count == 2)
+  let source = try #require(page.string as NSString?)
+  for part in ["章", "２"] {
+    let range = source.range(of: part)
+    try #require(range.location != NSNotFound)
+    let selection = try #require(page.selection(for: range))
+    view.currentSelection = selection
+    view.highlightSelection(with: .yellow)
+    #expect(strokes.count == 1)
+    let box = selection.bounds(for: page)
+    view.currentSelection = selection
+    view.completeTextSelection(
+      from: .init(page: page, point: CGPoint(x: box.minX, y: box.midY)),
+      to: .init(page: page, point: CGPoint(x: box.maxX, y: box.midY)), highlight: true)
+    #expect(strokes.count == 1)
+  }
+}
+
+@MainActor
+@Test("A vertical full stop leaves a gap above the next character without changing the quote")
+func verticalStopClearance() throws {
+  let content = twoColumns + "\nBT /V 14 Tf 1 0 0 1 252 540 Tm <\(hex("本文です。次の文"))> Tj ET"
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0))
+  let source = try #require(page.string as NSString?)
+  let view = PencilPDFView()
+  view.document = doc
+  let range = source.range(of: "本文です。")
+  try #require(range.location != NSNotFound)
+  let selected = try #require(page.selection(for: range))
+  let next = try #require(page.selection(for: NSRange(location: NSMaxRange(range), length: 1)))
+  var saved: InkStroke?
+  view.onStrokeFinished = { saved = $0 }
+  view.currentSelection = selected
+  view.highlightSelection(with: .yellow)
+  var stroke = try #require(saved)
+  #expect(stroke.text == "本文です。")
+  let box = CGRect(try #require(stroke.textLines?.last))
+  let previous = CGRect(x: 276, y: 240, width: 15, height: 300)
+  stroke.textLines?.insert(PDFRect(previous), at: 0)
+  let annotation = try #require(view.makeAnnotation(for: stroke) as? ColumnHighlightAnnotation)
+  let last = try #require(annotation.columns.last)
+  #expect(annotation.columns.first == previous)
+  #expect(last.minY > next.bounds(for: page).maxY)
+  #expect(last.minY < selected.bounds(for: page).minY + box.width * 0.2)
+  #expect(last.maxY == box.maxY && last.width == box.width)
+  #expect(stroke.textLines?.last == PDFRect(box))
+  stroke.text = "本文です"
+  let ordinary = try #require(view.makeAnnotation(for: stroke) as? ColumnHighlightAnnotation)
+  #expect(ordinary.columns == [previous, box])
+  stroke.text = "横書き。"
+  let row = CGRect(x: 50, y: 100, width: 170, height: 16)
+  stroke.textLines = [PDFRect(row)]
+  #expect(view.makeAnnotation(for: stroke)?.bounds == row)
 }

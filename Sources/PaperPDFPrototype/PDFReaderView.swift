@@ -499,7 +499,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   // particularly in the tracking loop or when crossing into a new page.
   fileprivate func filterSelectionLayers() {
     guard let layer else { return }
-    var exclusions = [ObjectIdentifier: CGRect]()
+    var exclusions = [ObjectIdentifier: [CGRect]]()
+    var columns = [ObjectIdentifier: ClosedRange<CGFloat>]()
     if let start = dragStart, let window, let selection = currentSelection,
       let event = NSApp.currentEvent, event.window === window,
       event.type == .leftMouseDragged || event.type == .leftMouseUp
@@ -514,18 +515,26 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
         }
         let inNotes = dragRegions[ObjectIdentifier(start.page)]?.noteArea?.contains(start.point) == true
           || dragRegions[ObjectIdentifier(end)]?.noteArea?.contains(convert(point, to: end)) == true
-        if !inNotes {
-          for page in selection.pages {
-            let key = ObjectIdentifier(page)
-            guard let area = dragRegions[key]?.noteArea,
-              let pageLayer = paperOverlays[key]?.superview?.layer else { continue }
-            let crop = page.bounds(for: .cropBox)
-            exclusions[ObjectIdentifier(pageLayer)] = area.offsetBy(dx: -crop.minX, dy: -crop.minY)
+        for page in selection.pages {
+          let key = ObjectIdentifier(page)
+          guard let regions = dragRegions[key],
+            let pageLayer = paperOverlays[key]?.superview?.layer else { continue }
+          let crop = page.bounds(for: .cropBox)
+          let id = ObjectIdentifier(pageLayer)
+          var hidden = regions.margins
+          if !inNotes, let area = regions.noteArea { hidden.append(area) }
+          if !hidden.isEmpty {
+            exclusions[id] = hidden.map { $0.offsetBy(dx: -crop.minX, dy: -crop.minY) }
+          }
+          if !inNotes, page === start.page, page === end,
+            let limits = regions.columnLimits(from: start.point, to: convert(point, to: end))
+          {
+            columns[id] = (limits.lowerBound - crop.minX)...(limits.upperBound - crop.minX)
           }
         }
       }
     }
-    TiltedText.hideSelection(in: layer, excluding: exclusions)
+    TiltedText.hideSelection(in: layer, excluding: exclusions, columns: columns)
   }
 
   private func repairVisiblePages() {
@@ -1307,11 +1316,27 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     registerUndoForErase(stroke)
   }
 
+  private static let textPadding: CGFloat = 1
+
+  /// Keep the original selection boxes on disk. The Japanese full stop sits
+  /// high in its vertical cell, so the usual padding touches the next glyph.
+  /// Use the same visible bounds for drawing and erasing old and new marks.
+  private func highlightRects(for stroke: InkStroke) -> [CGRect]? {
+    guard let lines = stroke.textLines, !lines.isEmpty else { return nil }
+    var rects = lines.map(CGRect.init)
+    if stroke.text?.last == "。", let last = rects.last,
+      last.height >= last.width, rects.contains(where: { $0.height > 1.5 * $0.width })
+    {
+      let trim = min(Self.textPadding + last.width * 0.08, last.height * 0.2)
+      rects[rects.count - 1] = last.divided(atDistance: trim, from: .minYEdge).remainder
+    }
+    return rects
+  }
+
   private func distance(from point: CGPoint, to stroke: InkStroke) -> CGFloat {
-    if let lines = stroke.textLines, !lines.isEmpty {
+    if let lines = highlightRects(for: stroke) {
       // Zero anywhere inside a highlighted line, so a tap on it erases it.
-      return lines.map { line in
-        let rect = CGRect(line)
+      return lines.map { rect in
         let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
         let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
         return hypot(dx, dy)
@@ -1339,8 +1364,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   }
 
   func makeAnnotation(for stroke: InkStroke) -> PDFAnnotation? {
-    if let lines = stroke.textLines, !lines.isEmpty {
-      return makeTextHighlight(for: stroke, lines: lines.map(CGRect.init))
+    if let lines = highlightRects(for: stroke) {
+      return makeTextHighlight(for: stroke, lines: lines)
     }
     guard stroke.points.count >= 2 else { return nil }
 
@@ -1473,9 +1498,13 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     for page in selection.pages {
       let pageIndex = document.index(for: page)
       let passage = repair?.passages[pageIndex]
-      let pageLines = passage == nil ? TiltedText.uprightLines(of: selection, on: page) : []
+      // Menu actions and double-click selections may have no drag endpoints.
+      let regions = passage == nil ? VerticalDrag.Regions(page) : nil
+      let pageLines = passage == nil ? TiltedText.uprightLines(of: selection, on: page).filter {
+        regions?.isMargin($0.bounds(for: page)) != true
+      } : []
       let rects = (passage?.columns ?? pageLines.map { $0.bounds(for: page) })
-        .map { $0.insetBy(dx: -0.5, dy: -1) }
+        .map { $0.insetBy(dx: -0.5, dy: -Self.textPadding) }
         .filter { $0.width > 1 && $0.height > 1 }
       guard pageIndex >= 0, !rects.isEmpty else { continue }
 
