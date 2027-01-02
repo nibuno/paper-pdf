@@ -603,3 +603,161 @@ func verticalListPositions() throws {
   #expect(runs.first?.last?.minY == 473.5)
   #expect(runs.last?.last?.minY == 456)
 }
+
+@MainActor
+@Test("A gap inside a column keeps the preview limits even if reconstruction fails")
+func splitBodyColumn() throws {
+  let content = shortColumn + "\nBT /V 14 Tf 1 0 0 1 300 400 Tm <\(hex("別の本文です"))> Tj ET"
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0))
+  let a = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 300, y: 533))
+  let b = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 286, y: 335))
+  let regions = try #require(VerticalDrag.Regions(page))
+  let full = try #require(page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)))
+  for (start, end) in [(a, b), (b, a)] {
+    let limits = try #require(regions.columnLimits(from: start.point, to: end.point))
+    let result = try #require(VerticalDrag.repair(full, from: start, to: end))
+    let boxes = try #require(result.passages[0]?.columns)
+    #expect(boxes.allSatisfy { limits.contains($0.midX) })
+    #expect(result.text.filter { !$0.isWhitespace } == "短い本文です別の本文です")
+    #expect(result.selection.string?.contains("年収") == false)
+  }
+}
+
+@MainActor
+@Test("Dragging into a two-character final column keeps the intended quote and ink")
+func shortFinalColumn() throws {
+  let content = twoColumns + "\nBT /V 14 Tf 1 0 0 1 256 540 Tm <\(hex("完了"))> Tj ET"
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0))
+  let a = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 276, y: 433))
+  let b = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 258, y: 519))
+  let raw = try #require(page.selection(from: a.point, to: b.point))
+  let view = PencilPDFView()
+  view.document = doc
+  for (start, end) in [(a, b), (b, a)] {
+    var saved: InkStroke?
+    view.onStrokeFinished = { saved = $0 }
+    view.currentSelection = raw
+    view.completeTextSelection(from: start, to: end, highlight: true)
+    #expect(saved?.text == "関係を整理します完了")
+    #expect(saved?.textLines?.count == 2)
+  }
+}
+
+private func checkbox(at x: Int, text: String) -> String {
+  let marker = """
+    BT /V 1 Tf 11 0 0 11 \(x) 540 Tm <25A0> Tj
+    0 -11 11 0 \(Double(x) - 4.18) 529 Tm <0020> Tj
+    """
+  return """
+    \(marker) ET
+    \(marker)
+    14 0 0 14 \(x) 526 Tm <\(hex(text))> Tj ET
+    """
+}
+
+@MainActor
+@Test("Translated checkbox runs follow graphics state and support font-size scaling")
+func checkboxCoordinates() throws {
+  let content = """
+    q 1 0 0 1 40 -20 cm
+    \(checkbox(at: 248, text: "春夏秋冬"))
+    Q
+    BT /V 11 Tf 1 0 0 1 200 540 Tm <25A0> Tj
+    /V 14 Tf 1 0 0 1 200 526 Tm <\(hex("花鳥風月"))> Tj ET
+    q 0 1 -1 0 600 0 cm
+    \(checkbox(at: 180, text: "回転した行"))
+    Q
+    """
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0)?.pageRef)
+  let runs = VerticalList.Positions().scan(page, em: 14)
+  #expect(runs.compactMap { $0.first?.midX } == [288, 200])
+  #expect(runs.compactMap { $0.first?.maxY } == [506, 526])
+}
+
+@MainActor
+@Test("A three-item checklist with no native selection has the same preview, quote and ink")
+func checkboxSelection() throws {
+  let items = ["花壇に春の花を植えてみる", "夏の夜に星空を眺める", "秋の公園を歩く"]
+  let content = [twoColumns, "q 1 0 0 1 8 0 cm", checkbox(at: 232, text: items[0]),
+                 checkbox(at: 208, text: items[1]), checkbox(at: 184, text: items[2]), "Q"]
+    .joined(separator: "\n")
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0))
+  let info = try #require(VerticalDrag.Regions(page))
+  let crop = page.bounds(for: .cropBox)
+  let a = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 240, y: 519))
+  let b = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 192, y: 526 - 14 * items[2].count + 7))
+  let view = PencilPDFView()
+  view.document = doc
+  for (start, end) in [(a, b), (b, a)] {
+    let preview = try #require(info.listPreview(from: start.point, to: end.point, crop: crop))
+    #expect(preview.count == 3)
+    view.currentSelection = nil
+    view.completeTextSelection(from: start, to: end, highlight: false)
+    #expect(view.readingSelectionText == items.joined())
+    var saved: InkStroke?
+    view.onStrokeFinished = { saved = $0 }
+    view.currentSelection = nil
+    view.completeTextSelection(from: start, to: end, highlight: true)
+    #expect(saved?.text == items.joined())
+    let rects = try #require(saved?.textLines?.map(CGRect.init))
+    #expect(rects.map(\.midX) == [240, 216, 192])
+    for (box, line) in zip(preview, rects) {
+      #expect(abs(box.midX * crop.width - line.midX) < 0.01)
+      #expect(abs(box.midY * crop.height - line.midY) < 0.01)
+      #expect(abs(box.height * crop.height + 2 - line.height) < 0.01)
+    }
+  }
+}
+
+@MainActor
+@Test("A large title and a horizontal document can still be highlighted from the menu")
+func highlightTitle() throws {
+  let title = "季節を楽しむ"
+  let heading = "BT /H 20 Tf 1 0 0 1 40 570 Tm <\(hex(title))> Tj ET"
+  let view = PencilPDFView()
+  for body in [twoColumns, twoColumns.replacingOccurrences(of: "/V", with: "/H")] {
+    let doc = try #require(PDFDocument(data: makePDF(content: heading + "\n" + body)))
+    let page = try #require(doc.page(at: 0))
+    let source = try #require(page.string as NSString?)
+    view.prepareForDocumentChange()
+    view.document = doc
+    var saved: InkStroke?
+    view.onStrokeFinished = { saved = $0 }
+    view.currentSelection = page.selection(for: source.range(of: title))
+    view.highlightSelection(with: .yellow)
+    #expect(saved?.text == title)
+  }
+}
+
+@MainActor
+@Test("Releasing on a folio below a short column keeps the same column")
+func finishOnFolio() throws {
+  let content = shortColumn + "\nBT /H 9 Tf 1 0 0 1 291 16 Tm <\(hex("１２"))> Tj ET"
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0))
+  let a = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 300, y: 533))
+  let b = VerticalDrag.Endpoint(page: page, point: CGPoint(x: 300, y: 19))
+  let info = try #require(VerticalDrag.Regions(page))
+  #expect(info.margins.contains { $0.contains(b.point) })
+  let raw = try #require(page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)))
+  for (start, end) in [(a, b), (b, a)] {
+    let fixed = try #require(VerticalDrag.repair(raw, from: start, to: end))
+    #expect(fixed.text == "短い本文です")
+    #expect(fixed.passages[0]?.columns.count == 1)
+  }
+}
+
+@MainActor
+@Test("Equal length checkbox items are never matched by guessing their order")
+func ambiguousCheckboxes() throws {
+  let content = [twoColumns, checkbox(at: 232, text: "春の公園を歩く"),
+                 checkbox(at: 208, text: "夏の夜空を見る")].joined(separator: "\n")
+  let doc = try #require(PDFDocument(data: makePDF(content: content)))
+  let page = try #require(doc.page(at: 0))
+  let info = try #require(VerticalDrag.Regions(page))
+  #expect(info.listCells.isEmpty)
+}

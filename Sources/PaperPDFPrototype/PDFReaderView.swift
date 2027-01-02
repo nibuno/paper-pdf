@@ -447,8 +447,14 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
   private var dragStart: VerticalDrag.Endpoint?
   private var repairedDrag: VerticalDrag?
   private var listPreview: (page: Int, rects: [CGRect])?
-  private var dragRegions: [ObjectIdentifier: VerticalDrag.Regions] = [:]
-  private var measuredPages: Set<ObjectIdentifier> = []
+  // Keep only a couple of spreads, including negative results for horizontal pages.
+  private struct Measurement {
+    let page: PDFPage
+    let crop: CGRect
+    let rotation: Int
+    let regions: VerticalDrag.Regions?
+  }
+  private var measurements = [Measurement]()
   private var gestureID = 0
   private var didFinishTextDrag = false
   private var isSelectingTextToHighlight = false
@@ -497,12 +503,24 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     screenUpdateObserver = observer
   }
 
+  private func regions(for page: PDFPage) -> VerticalDrag.Regions? {
+    let crop = page.bounds(for: .cropBox)
+    if let hit = measurements.first(where: {
+      $0.page === page && $0.rotation == page.rotation && $0.crop == crop
+    }) { return hit.regions }
+    let result = VerticalDrag.Regions(page)
+    if measurements.count >= 4 { measurements.removeFirst() }
+    measurements.append(Measurement(page: page, crop: crop, rotation: page.rotation, regions: result))
+    return result
+  }
+
   // PDFKit can install selection layers before attaching the page overlay,
   // particularly in the tracking loop or when crossing into a new page.
   fileprivate func filterSelectionLayers() {
     guard let layer else { return }
     var exclusions = [ObjectIdentifier: [CGRect]]()
     var columns = [ObjectIdentifier: ClosedRange<CGFloat>]()
+    var replacing: ObjectIdentifier?
     listPreview = nil
     if let start = dragStart, let window,
       let event = NSApp.currentEvent, event.window === window,
@@ -510,24 +528,22 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     {
       let point = convert(event.locationInWindow, from: nil)
       if let end = page(for: point, nearest: false), (currentSelection?.pages.count ?? 0) <= 2 {
-        for page in [start.page, end] {
-          let key = ObjectIdentifier(page)
-          if measuredPages.insert(key).inserted {
-            dragRegions[key] = VerticalDrag.Regions(page)
-          }
-        }
-        let inNotes = dragRegions[ObjectIdentifier(start.page)]?.noteArea?.contains(start.point) == true
-          || dragRegions[ObjectIdentifier(end)]?.noteArea?.contains(convert(point, to: end)) == true
+        let startInfo = regions(for: start.page)
+        let endInfo = start.page === end ? startInfo : regions(for: end)
+        let inNotes = startInfo?.noteArea?.contains(start.point) == true
+          || endInfo?.noteArea?.contains(convert(point, to: end)) == true
         if !inNotes, start.page === end, let doc = document,
-          paperOverlays[ObjectIdentifier(end)] != nil,
-          let rects = dragRegions[ObjectIdentifier(end)]?.listPreview(
+          let pageLayer = paperOverlays[ObjectIdentifier(end)]?.superview?.layer,
+          let rects = endInfo?.listPreview(
             from: start.point, to: convert(point, to: end), crop: end.bounds(for: .cropBox))
         {
+          replacing = ObjectIdentifier(pageLayer)
           listPreview = (doc.index(for: end), rects)
         }
         for page in currentSelection?.pages ?? [] {
           let key = ObjectIdentifier(page)
-          guard let regions = dragRegions[key],
+          guard page === start.page || page === end,
+            let regions = page === start.page ? startInfo : endInfo,
             let pageLayer = paperOverlays[key]?.superview?.layer else { continue }
           let crop = page.bounds(for: .cropBox)
           let id = ObjectIdentifier(pageLayer)
@@ -545,7 +561,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       }
     }
     TiltedText.hideSelection(in: layer, excluding: exclusions, columns: columns,
-                             replacingSelection: listPreview != nil)
+                             replacingSelectionOn: replacing)
   }
 
   private func repairVisiblePages() {
@@ -758,8 +774,6 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     didFinishTextDrag = false
     dragStart = nil
     listPreview = nil
-    dragRegions.removeAll()
-    measuredPages.removeAll()
     repairedDrag = nil
     if event.clickCount == 1, event.modifierFlags.intersection([.shift, .option, .control]).isEmpty,
       interactionMode == .reading || (interactionMode == .highlighter && highlighterFollowsText),
@@ -944,11 +958,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     guard !didFinishTextDrag else { return }
     didFinishTextDrag = true
     let start = dragStart
-    let regions = dragRegions
     dragStart = nil
     listPreview = nil
-    dragRegions.removeAll()
-    measuredPages.removeAll()
     let point = convert(event.locationInWindow, from: nil)
     let end = page(for: point, nearest: false).map {
       VerticalDrag.Endpoint(page: $0, point: convert(point, to: $0))
@@ -957,19 +968,18 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     // PDFKit finishes the native selection on the next run-loop turn.
     DispatchQueue.main.async { [weak self] in
       guard let self, self.gestureID == id else { return }
-      self.completeTextSelection(from: start, to: end, highlight: highlight, cached: regions)
+      self.completeTextSelection(from: start, to: end, highlight: highlight)
     }
   }
 
   func completeTextSelection(
-    from start: VerticalDrag.Endpoint?, to end: VerticalDrag.Endpoint?, highlight: Bool,
-    cached: [ObjectIdentifier: VerticalDrag.Regions] = [:]
+    from start: VerticalDrag.Endpoint?, to end: VerticalDrag.Endpoint?, highlight: Bool
   ) {
     if let start, let end, let document, start.page.document === document,
       let original = currentSelection ?? (start.page.string?.contains("■ ■ ") == true
         ? PDFSelection(document: document) : nil),
       start.page !== end.page || hypot(start.point.x - end.point.x, start.point.y - end.point.y) > 3,
-      let repair = VerticalDrag.repair(original, from: start, to: end, cached: cached)
+      let repair = VerticalDrag.repair(original, from: start, to: end, measure: regions(for:))
     {
       repairedDrag = repair
       currentSelection = repair.selection
@@ -1127,9 +1137,8 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
     didFinishTextDrag = false
     dragStart = nil
     listPreview = nil
-    dragRegions.removeAll()
-    measuredPages.removeAll()
     repairedDrag = nil
+    measurements.removeAll()
     // The window undo manager also contains sticky-note deletion actions whose
     // target is ReaderModel. Clear the whole document history so an action from
     // the previous PDF can never mutate the newly opened sidecar.
@@ -1347,7 +1356,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       let page = document?.page(at: stroke.pageIndex)
     {
       if digitCells[stroke.pageIndex] == nil {
-        digitCells[stroke.pageIndex] = VerticalDrag.Regions(page)?.digitCells(padding: Self.textPadding) ?? []
+        digitCells[stroke.pageIndex] = regions(for: page)?.digitCells(padding: Self.textPadding) ?? []
       }
       for (source, cell) in digitCells[stroke.pageIndex] ?? [] {
         let padded = source.insetBy(dx: -0.5, dy: -Self.textPadding)
@@ -1535,7 +1544,7 @@ final class PencilPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
       let pageIndex = document.index(for: page)
       let passage = repair?.passages[pageIndex]
       // Menu actions and double-click selections may have no drag endpoints.
-      let regions = passage == nil ? VerticalDrag.Regions(page) : nil
+      let regions = passage == nil ? regions(for: page) : nil
       let pageLines = passage == nil ? TiltedText.uprightLines(of: selection, on: page).filter {
         regions?.isMargin($0.bounds(for: page)) != true
       } : []

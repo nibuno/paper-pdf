@@ -41,7 +41,7 @@ struct VerticalDrag {
 
   static func repair(
     _ original: PDFSelection, from start: Endpoint, to end: Endpoint,
-    cached: [ObjectIdentifier: Regions] = [:]
+    measure: (PDFPage) -> Regions? = { Regions($0) }
   ) -> Self? {
     guard let document = start.page.document, end.page.document === document else { return nil }
     let a = document.index(for: start.page)
@@ -52,7 +52,7 @@ struct VerticalDrag {
     var regions = [Int: Regions]()
     for index in min(a, b)...max(a, b) {
       guard let page = document.page(at: index) else { return nil }
-      regions[index] = cached[ObjectIdentifier(page)] ?? Regions(page)
+      regions[index] = measure(page)
     }
     let inNotes = [first, last].contains { hit in
       regions[document.index(for: hit.page)]?.noteArea?.contains(hit.point) == true
@@ -60,16 +60,22 @@ struct VerticalDrag {
     let inMargin = [first, last].contains { hit in
       regions[document.index(for: hit.page)]?.margins.contains { $0.contains(hit.point) } == true
     }
+    let columns = a == b && !inNotes
+      ? regions[a]?.columnLimits(from: first.point, to: last.point) : nil
     if !inNotes, !inMargin,
       let fixed = reconstruct(original, document: document, first: first, last: last,
-                              pages: min(a, b)...max(a, b), regions: regions)
+                              pages: min(a, b)...max(a, b), regions: regions, columns: columns)
     {
       return fixed
     }
 
     // Even when the body is in the correct reading order, PDFKit inserts
     // the folio and the next running head between pages of a spread.
-    guard regions.values.contains(where: { !$0.margins.isEmpty || (!inNotes && $0.noteArea != nil) })
+    // When a gap splits the body into blocks, reconstruction can fail.
+    // Apply the preview's column limits to the native lines as well.
+    guard columns != nil || regions.values.contains(where: {
+      !$0.margins.isEmpty || (!inNotes && $0.noteArea != nil)
+    })
     else { return nil }
     let filtered = PDFSelection(document: document)
     var kept = [Int: Passage]()
@@ -79,7 +85,8 @@ struct VerticalDrag {
       let lines = TiltedText.uprightLines(of: original, on: page).filter { line in
         guard let info = regions[index] else { return true }
         let box = line.bounds(for: page)
-        if info.isMargin(box) || (!inNotes && info.isNote(box)) {
+        if info.isMargin(box) || (!inNotes && info.isNote(box))
+          || columns?.contains(box.midX) == false {
           removed = true
           return false
         }
@@ -96,7 +103,7 @@ struct VerticalDrag {
 
   private static func reconstruct(
     _ original: PDFSelection, document: PDFDocument, first: Endpoint, last: Endpoint,
-    pages: ClosedRange<Int>, regions: [Int: Regions]
+    pages: ClosedRange<Int>, regions: [Int: Regions], columns: ClosedRange<CGFloat>?
   ) -> Self? {
     let selection = PDFSelection(document: document)
     var passages = [Int: Passage]()
@@ -104,8 +111,6 @@ struct VerticalDrag {
     for index in pages {
       guard let page = document.page(at: index), let info = regions[index],
         let layout = info.listLayout ?? Layout(page, regions: info) else { return nil }
-      let columns = first.page === last.page
-        ? info.columnLimits(from: first.point, to: last.point) : nil
       var lo = 0
       var hi = layout.glyphs.count - 1
       if first.page === page {
@@ -220,15 +225,22 @@ struct VerticalDrag {
         let atBottom = box.midY < crop.minY + edge && box.maxY < body.minY - em
         guard atTop || atBottom else { return nil }
         let text = (line.string ?? "").filter { !$0.isWhitespace }
-        let folio = !text.isEmpty && text.count <= 6 && text.allSatisfy(\.isNumber)
-        guard folio || (atTop && box.width > 1.5 * box.height) else { return nil }
+        // Larger standalone titles at the top are selectable. The chapter
+        // label in a running head can itself use an enlarged numeral.
+        let chapter = text.hasPrefix("第") && text.hasSuffix("章")
+        let small = box.height <= 1.1 * em
+        let folio = small && !text.isEmpty && text.count <= 6
+          && text.unicodeScalars.allSatisfy { CharacterSet.decimalDigits.contains($0) }
+        guard folio || (atTop && (small || chapter) && box.width > 1.5 * box.height)
+        else { return nil }
         return box.insetBy(dx: -1, dy: -1)
       }
       if !listCells.isEmpty { listLayout = Layout(page, regions: self) }
     }
 
     func listPreview(from start: CGPoint, to end: CGPoint, crop: CGRect) -> [CGRect]? {
-      guard let layout = listLayout else { return nil }
+      guard let layout = listLayout,
+        !margins.contains(where: { $0.contains(start) || $0.contains(end) }) else { return nil }
       let columns = columnLimits(from: start, to: end)
       guard let a = layout.nearest(start, in: columns), let b = layout.nearest(end, in: columns)
       else { return nil }
@@ -269,12 +281,19 @@ struct VerticalDrag {
     /// gutter. Switching columns on that drift adds a whole line of text.
     func columnLimits(from start: CGPoint, to end: CGPoint) -> ClosedRange<CGFloat>? {
       let body = (boxes + listColumns).filter {
-        !isNote($0) && $0.width >= 0.8 * width && $0.width <= 1.35 * width
-          && $0.height >= 3 * width
+        // A short final line is a valid endpoint when hit directly. Do
+        // not use it to attract pointers in the neighbouring gutter.
+        !isNote($0) && !isMargin($0) && $0.width >= 0.8 * width && $0.width <= 1.35 * width
+          && ($0.height >= 3 * width || $0.contains(start) || $0.contains(end))
       }
-      guard let top = body.map(\.maxY).max(), let bottom = body.map(\.minY).min(),
-        max(start.y, end.y) <= top + width, min(start.y, end.y) >= bottom - 2 * width
+      guard let top = body.map(\.maxY).max(), let bottom = body.map(\.minY).min()
       else { return nil }
+      // Keep the horizontal constraint when one end slips onto a folio.
+      let band = (bottom - 2 * width)...(top + width)
+      let endpoints = [start, end].filter { point in
+        !margins.contains(where: { $0.contains(point) })
+      }
+      guard !endpoints.isEmpty, endpoints.allSatisfy({ band.contains($0.y) }) else { return nil }
       let left = min(start.x, end.x), right = max(start.x, end.x)
       // Keep nearest-column behaviour for wrapping from the bottom of one
       // line to the top of the next, and for short cross-column drags.

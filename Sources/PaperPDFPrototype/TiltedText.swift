@@ -66,15 +66,16 @@ enum TiltedText {
   /// Called before each screen update; does nothing when nothing has changed.
   static func hideSelection(
     in pageLayer: CALayer, excluding areas: [ObjectIdentifier: [CGRect]] = [:],
-    columns: [ObjectIdentifier: ClosedRange<CGFloat>] = [:], replacingSelection: Bool = false
+    columns: [ObjectIdentifier: ClosedRange<CGFloat>] = [:], replacingSelectionOn replacement: ObjectIdentifier? = nil
   ) {
     for layer in selectionLayers(in: pageLayer) {
       // PDFKit may reuse a layer for another line while dragging.
-      var hides = replacingSelection || isTilted(layer)
-      if !hides && (!areas.isEmpty || !columns.isEmpty) {
+      var hides = isTilted(layer)
+      if !hides && (replacement != nil || !areas.isEmpty || !columns.isEmpty) {
         var ancestor = layer.superlayer
         while let parent = ancestor {
           let key = ObjectIdentifier(parent)
+          if key == replacement { hides = true; break }
           if areas[key] != nil || columns[key] != nil {
             let box = layer.convert(layer.bounds, to: parent)
             hides = areas[key]?.contains { area in

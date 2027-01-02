@@ -40,34 +40,95 @@ enum VerticalList {
   }
 
   /// Recognise a small marker followed one em below by a vertical body
-  /// run. Only handle upright, untransformed, two-byte glyph runs.
+  /// run. Only handle upright, uniformly scaled, two-byte glyph runs.
   final class Positions {
+    private struct Graphics {
+      var transform = CGAffineTransform.identity
+      var fontSize: CGFloat = 0
+      var spacing: CGFloat = 0
+    }
+    private var graphics = Graphics()
+    private var stack = [Graphics]()
+    private var invalid = false
     private var marker: CGPoint?
     private var origin: CGPoint?
     private var width: CGFloat = 0
     private var runs = [[CGRect]]()
     private var remaining = 4096
 
-    func scan(_ page: CGPDFPage, em: CGFloat) -> [[CGRect]] {
+    private func resetPosition() {
       marker = nil
       origin = nil
+    }
+
+    private static func matrix(_ scanner: CGPDFScannerRef) -> CGAffineTransform? {
+      var m = [CGFloat](repeating: 0, count: 6)
+      for i in m.indices.reversed() {
+        guard CGPDFScannerPopNumber(scanner, &m[i]), m[i].isFinite else { return nil }
+      }
+      return CGAffineTransform(a: m[0], b: m[1], c: m[2], d: m[3], tx: m[4], ty: m[5])
+    }
+
+    func scan(_ page: CGPDFPage, em: CGFloat) -> [[CGRect]] {
+      resetPosition()
+      graphics = Graphics()
+      stack.removeAll()
+      invalid = false
       runs.removeAll()
       remaining = 4096
       width = em
       guard let ops = CGPDFOperatorTableCreate() else { return [] }
+      CGPDFOperatorTableSetCallback(ops, "q") { _, info in
+        guard let info else { return }
+        let state = Unmanaged<Positions>.fromOpaque(info).takeUnretainedValue()
+        state.resetPosition()
+        guard state.stack.count < 128 else { state.invalid = true; return }
+        state.stack.append(state.graphics)
+      }
+      CGPDFOperatorTableSetCallback(ops, "Q") { _, info in
+        guard let info else { return }
+        let state = Unmanaged<Positions>.fromOpaque(info).takeUnretainedValue()
+        state.resetPosition()
+        guard let saved = state.stack.popLast() else { state.invalid = true; return }
+        state.graphics = saved
+      }
+      CGPDFOperatorTableSetCallback(ops, "cm") { scanner, info in
+        guard let info else { return }
+        let state = Unmanaged<Positions>.fromOpaque(info).takeUnretainedValue()
+        state.resetPosition()
+        guard let matrix = Positions.matrix(scanner) else { state.invalid = true; return }
+        state.graphics.transform = matrix.concatenating(state.graphics.transform)
+      }
+      CGPDFOperatorTableSetCallback(ops, "Tf") { scanner, info in
+        guard let info else { return }
+        let state = Unmanaged<Positions>.fromOpaque(info).takeUnretainedValue()
+        state.origin = nil
+        if !CGPDFScannerPopNumber(scanner, &state.graphics.fontSize) { state.invalid = true }
+      }
+      CGPDFOperatorTableSetCallback(ops, "Tc") { scanner, info in
+        guard let info else { return }
+        let state = Unmanaged<Positions>.fromOpaque(info).takeUnretainedValue()
+        state.resetPosition()
+        if !CGPDFScannerPopNumber(scanner, &state.graphics.spacing) { state.invalid = true }
+      }
+      // A relative move invalidates the absolute marker/body pair.
+      for op in ["BT", "ET", "Td", "TD", "T*", "'", "\""] {
+        CGPDFOperatorTableSetCallback(ops, op) { _, info in
+          if let info { Unmanaged<Positions>.fromOpaque(info).takeUnretainedValue().resetPosition() }
+        }
+      }
       CGPDFOperatorTableSetCallback(ops, "Tm") { scanner, info in
         guard let info else { return }
         let state = Unmanaged<Positions>.fromOpaque(info).takeUnretainedValue()
         state.origin = nil
-        var m = [CGFloat](repeating: 0, count: 6)
-        for i in m.indices.reversed() {
-          guard CGPDFScannerPopNumber(scanner, &m[i]) else { return }
-        }
-        guard m[1] == 0, m[2] == 0, m[0] == m[3] else { return }
-        let pt = CGPoint(x: m[4], y: m[5])
-        if (0.6...0.95).contains(m[0] / state.width) {
+        guard state.graphics.spacing == 0, let matrix = Positions.matrix(scanner) else { return }
+        let m = matrix.concatenating(state.graphics.transform)
+        guard m.b == 0, m.c == 0, m.a == m.d, m.a > 0 else { return }
+        let pt = CGPoint(x: m.tx, y: m.ty)
+        let size = m.a * state.graphics.fontSize
+        if (0.6...0.95).contains(size / state.width) {
           state.marker = pt
-        } else if let marker = state.marker, abs(m[0] - state.width) < 0.1,
+        } else if let marker = state.marker, abs(size - state.width) < 0.1,
           abs(marker.x - pt.x) < 0.1, abs(marker.y - pt.y - state.width) < 0.1 {
           state.origin = pt
           state.marker = nil
@@ -108,7 +169,7 @@ enum VerticalList {
         CGPDFContentStreamRelease(stream)
         CGPDFOperatorTableRelease(ops)
       }
-      guard CGPDFScannerScan(scanner) else { return [] }
+      guard CGPDFScannerScan(scanner), !invalid, stack.isEmpty else { return [] }
       return runs
     }
 
